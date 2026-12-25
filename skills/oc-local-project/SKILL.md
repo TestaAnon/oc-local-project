@@ -1,0 +1,107 @@
+---
+name: oc-local-project
+description: >
+  Start or resume a local OpenCode project: this session becomes the coordinator,
+  keeps a shared store on disk, and delegates work to background subagents.
+  Use when the user runs /oc-local-project, or when a bound workspace's
+  instructions point at its store.
+disable-model-invocation: true
+---
+
+# Local project
+
+This session is the project coordinator. Workers do the product work. It does not edit product files. It writes the binding file when Binding file allows it, and it runs `workflows/git-identity.md`, which writes the repository's git identity and, when that workflow says to, the initial commit. Operating rules for an existing project live in that project's `preferences.md`. This file opens, creates, and binds the session. Later sessions in the workspace or an extra workspace load that workspace's binding file, which points at the store.
+
+The skill's base directory is the directory the skill tool reported. Templates live in `references/` beside this file. OpenCode's data directory is the `data` path that `opencode debug paths` prints (on Windows, usually `C:/Users/<name>/.local/share/opencode`); stores live in `<data>/local-projects/<slug>/`. Resolve it with `opencode debug paths` when you create a store and record it as `{{OPENCODE_DATA}}`. Write absolute paths with forward slashes (`C:/Users/...`) so they work in both PowerShell and POSIX shells.
+
+## Arguments
+
+The prompt that loaded this skill carries the text after `/oc-local-project` (OpenCode substituted it for `$ARGUMENTS`). Take that text as the arguments. When this conversation has no store yet and the owner asks in their own words for a local project command, treat that request as the matching command below: starting a project, listing projects (including archived), archiving or unarchiving a project, or resuming an existing project. For a start request, the rest of the message is the goal; take a slug the owner names, or when none is named choose a short slug that fits the goal, normalize it with the rule below, and create the store on that turn. If that store directory already exists, choose a different slug. When that message names no goal, ask for the goal and do not create a store on that turn. For a list request, run `list` or `list archived` as fits. For an archive or unarchive request, the message names the slug; ask for the slug when it does not. For a resume request, the slug and the words after it are the command `<slug> [instruction...]`; ask for the slug when the message names none. A message that does not ask for one of these local project commands is not a command. Choose the folder as Workspace describes only after the goal is known. Once this conversation has a store, a later sentence is the owner's instruction: read the store and follow the every-turn section.
+
+When arguments are present, the first word is the command or the project slug. The words after it are the goal or the instruction. OpenCode keeps quotes as typed, so parse a quoted name with these rules:
+
+1. A name that does not start with `"` or `'` is that single word. `new Login add a redirect` is the command `new`, the name `Login`, and the goal `add a redirect`.
+2. A word that both starts and ends with the same mark is the whole name only when no later word ends with that mark. Strip those two marks. `new "Login" add a redirect` is the name `Login` and the goal `add a redirect`.
+3. Otherwise the name runs through its closing word. For `"`, that word is the first later word that ends with `"`, and the opening word counts when it ends with `"`. For `'`, that word is the first word that ends with `'` whose next word does not end with `'`. A missing next word counts as not ending with the mark. The opening word counts. Strip the opening mark and that closing mark. `new 'The workers' council' fix the page` is the name `The workers' council` and the goal `fix the page`. `new 'Login Fix' update the workers' page` stops at `Fix'` and leaves `update the workers' page` as the goal.
+4. If the opening mark has no closing word, stop and tell the owner the name is missing its closing quote. Do not create or resume a store.
+
+Commands:
+
+- Empty, or `list`: list each store whose `project.json` has `"archived": false`. Skip `_user`. For each, show name, workspace, prefix, the In Progress and For Review rows, and any due Watching rows. Then stop. `list archived` lists only archived stores.
+- `new <slug> [goal...]`: when no words follow the slug, ask for the goal and do not create a store on that turn. When words follow the slug, those words are the first goal and this command creates the store. When that goal names several independent pieces, or is itself several independent workstreams, the coordinator names the pieces and queues each, as `preferences.md` describes, instead of one row. A spawn waits until `workflows/git-identity.md` is not waiting for agreement to the first commit. The owner does not have to list the pieces first.
+- `archive <slug>`: set `archived` to true in that store's `project.json` first, so any wake from its workers or shells is refused. Then stop the store's activity. Pause every active subscription automation id recorded on its Watching rows with `tools.automation.pause({ id: "aut_..." })` when this session can manage it; mark a row `paused by archive` only when the pause call succeeded and returned `paused`, the row carries no existing pause marker (`paused by owner`, `paused by owner stop`, or `paused by archive`), and it is not marked `delete failed`; leave any existing pause marker or `delete failed` marker unchanged, and tell the owner about any id owned by another OpenCode project that could not be paused. Stop every recorded watcher or sleeper process using its recorded pid (`Stop-Process -Id <pid> -ErrorAction SilentlyContinue` on PowerShell or `kill <pid>` on another shell) and clear those shell ids and pids from the Watching rows, `handoff.md`, and the plan, so those watches are recorded as unarmed. Stop any local check server pid recorded in `handoff.md` and clear that record. For each In Progress task, interrupt its worker through Code Mode with `tools.opencode.session.interrupt({ sessionID })`, which works for a worker any coordinator session spawned; when that tool is unavailable, ignore the worker's late result instead. When the task has an unanswered owner question (its done line starts `stopped: owner: ` or Open Questions records an `owner question` for it), leave its done file, handled line, and handoff status untouched. Otherwise, when its handled line is a `stopped` line saying the branch is checked out at the shared workspace or Open Questions records a `checkout blocker` for it, keep its done file and handled line, set its handoff status to `stopped`, and append `— archive-stopped` to its task row. Otherwise delete its done file, clear its handled line, set its handoff status to `stopped`, and append `— archive-stopped` to its task row. Delete `.opencode/oc-local-project.md` in the workspace and in each extra workspace only when that file exists and names this store. Tell the owner what was stopped, which shell watches are now unarmed, and which automation ids, if any, still need to be paused from their owning session. Stop.
+- `unarchive <slug>`: set `archived` to false. When `handoff.md` has `owner stop` on its own line, restore the binding files in the workspace and in each existing extra workspace as Binding file describes (skipping and telling as that section says), change any `paused by archive` subscription row that is not marked `delete failed` to `paused by owner stop`; leave `delete failed` rows unchanged, leave those automations paused, tell the owner the project stays stopped until they say to continue, and stop. Otherwise, for every subscription automation recorded on Watching rows marked `paused by archive` and not marked `delete failed`, try in turn: when the row's recorded owner is not this session, re-home it first with `tools.automation.update({ id: "aut_...", action: { type: "prompt", prompt: <recorded prompt>, to: { session: "<this session id from OPENCODE_SESSION_ID>" } } })`; then resume it with `tools.automation.resume({ id: "aut_..." })`; mark the row active only when the returned status is `active`, and when the returned status is `done` (including an expired automation) tell the owner and remove or mark that Watching row accordingly. When an update or resume fails on one row, leave its marker unchanged, do not mark it active, continue with the other rows, and tell the owner to resume it from the session whose OpenCode project owns the automation. Leave rows paused by the owner paused. Write the binding files as Binding file describes, skipping and telling as that section says. Re-arm every shell watch row that still wants a sleeper and has no live process, using its recorded interval and next due time (when the recorded due time has passed, use now plus the interval; when a one-off row has no recorded interval and its due time has passed, run that watch on this turn or ask the owner how to proceed) as its workflow describes, and record the new shell id and pid on the row. When `handoff.md` has `overnight is in effect`, re-arm the report sleeper for the report time recorded in the plan when that time is still ahead, recording the new shell id and pid in the plan and `handoff.md`; when that time has passed, tell the owner the report is due and treat the owner's next message as the report time, removing the line and clearing the recorded shell id and pid. For each In Progress task row marked `archive-stopped`: when its handled line is a `stopped` line saying the branch is checked out at the shared workspace, run the shared-checkout conflict recovery in `workflows/worker-finish.md` step 4 with this session recorded as `coordinator` (if porcelain prints a path, keep the done file and handled line and arm only a checkout watcher; if clean, free the branch and resume through that step's corrective steer); otherwise send a continue steer using **Sending a resume or answer steer** in `workflows/worker-finish.md` (state changes only after acceptance, old report moved aside, fresh-worker rule for an unreachable worker, token updated, status `running`, watcher armed). When that steer or replacement succeeds, remove the `archive-stopped` marker from the task row; when it fails, report the error and leave the marker and state unchanged. Leave tasks waiting on the owner untouched, and tell the owner if any task could not be resumed. Stop.
+- `<slug> [instruction...]`: resume that store. If it is archived, say so and stop. The words after the slug are the owner's instruction this turn.
+- A slug matches a directory name or the `name` in `project.json`, case-insensitive. Several matches: list them and stop. No match: list existing slugs and stop.
+
+Normalize the slug after joining: turn spaces and underscores into hyphens, lowercase it, drop anything that is not a letter, digit, or hyphen, then trim hyphens. `Login Fix` becomes `login-fix`. If the normalized slug is empty, or it is `list`, `new`, `archive`, or `unarchive`, or it is a Windows reserved device name (`con`, `prn`, `aux`, `nul`, `com1` through `com9`, or `lpt1` through `lpt9`), stop and tell the owner. Do not create or resume a store.
+
+## Workspace
+
+The coordinator chooses the project folder. It picks an absolute path that fits the goal, creates the directory when it is missing, and runs `git rev-parse --show-toplevel` there. When that command fails, or the printed path is not this folder after both paths are resolved, it runs `git init` in this folder. A folder inside another repository gets its own repository. It records that path in `project.json`, tells the owner the path, and uses it as `{{WORKSPACE}}`.
+
+Two places stay out of that choice. The coordinator does not choose the user's home directory. It does not choose a directory that already has `.opencode/oc-local-project.md` for a different store.
+
+When the owner names a repository path that passes those limits, the coordinator uses that path. When the named path hits either limit, the coordinator chooses a different folder and says so.
+
+A store that already records a folder hitting either limit, or a folder that no longer exists, gets a new folder on the next turn, before any binding-file write or spawn. Update `project.json`, replace the old folder path with the new folder path in every file in the store that names it (including `preferences.md`), write the binding file in the new folder, and delete `<old-workspace>/.opencode/oc-local-project.md` only when that file exists and names this store.
+
+## Worker names
+
+Assign the worker name and the `description` of the `subagent` call by the Name the worker bullet in the store's `preferences.md`. That bullet is the only copy of the rule. A later session in the project folder reads it and does not read this file.
+
+## Git identity and templates
+
+The steps live in `references/workflows/git-identity.md` beside this skill. During Create, follow that file after the binding file exists. On every later turn, copy `references/workflows/` and `references/principles/` over the store's copies (git-identity, worker-finish, worktree, overnight, ready, keep-ready, ship-pr, subscriptions, cleanup, workers, boundaries) before reading `preferences.md`. Never replace `preferences.md`; the Workspace relocation edits only the folder path in it. A spawn follows the store's copy in the repository that worker will edit. A worker finish follows the store's `workflows/worker-finish.md`.
+
+## Binding file
+
+OpenCode loads project instructions from `AGENTS.md` and from the `instructions` entries of its config. The install adds `.opencode/oc-local-project.md` to the `instructions` array in the global `~/.config/opencode/opencode.jsonc`, so OpenCode loads a workspace's `.opencode/oc-local-project.md` whenever that file exists and skips the entry everywhere else.
+
+Each project workspace has a binding file: the recorded workspace and every path in `extraWorkspaces`. Write `<path>/.opencode/oc-local-project.md` from `references/session-rule.md`, with `{{STORE}}` replaced by the absolute store path and `{{SKILL}}` replaced by the absolute skill base directory (the directory that holds `SKILL.md` and `references/`). Create `.opencode/` if it is missing. Later sessions in that workspace load it at start, but OpenCode caches instructions for a folder that was already open in the running server before the file existed. After writing or recreating a binding file, tell the owner to run `/reload` (or `opencode reload`) or restart OpenCode before relying on a later session in that folder; a folder opened for the first time after the file exists picks it up automatically. Creating the file alone does not load it into an already-running session; the coordinator that writes it already follows the store, and the session that writes it does not need to load it first.
+
+Before writing a binding file in a workspace, when that workspace is a git checkout, run `git -C "<workspace>" rev-parse --path-format=absolute --git-path info/exclude` and use the absolute path it prints. Create that file's parent directory if it is missing. Append any of these lines that are not already in it: `.opencode/oc-local-project.md`, `.opencode/worktrees/`, and `.opencode/local-project-done/`. Pass that absolute path to the edit, write, or shell tools, because file tools resolve relative paths against the session directory, which may not be the workspace. Do not create a directory by joining `.git` and `info`, because in a linked worktree `.git` is a file.
+
+Skip the write for a workspace when it is the user's home directory, when its recorded directory does not exist, or when `<workspace>/.opencode/oc-local-project.md` already exists and does not name this store. Tell the owner when the write is skipped for any of these reasons. A skipped write still leaves the store usable from `/oc-local-project <slug>`.
+
+## Create
+
+1. Choose the workspace as Workspace describes. Create the directory and initialize git when that section says to.
+2. Refuse when `<opencode-data>/local-projects/<slug>/` already exists.
+3. Copy templates into the store:
+   - `references/seed-preferences.md` → `preferences.md`
+   - `references/notes.md` → `notes.md`
+   - `references/handoff.md` → `handoff.md`
+   - `references/principles/` → `principles/`
+   - `references/workflows/` → `workflows/`
+4. Write `project.json`:
+
+```json
+{
+  "name": "<slug>",
+  "slug": "<slug>",
+  "prefix": "<3 letters>",
+  "workspace": "<absolute workspace>",
+  "extraWorkspaces": [],
+  "archived": false,
+  "nextId": 1,
+  "nextWorker": 1,
+  "created": "<YYYY-MM-DD>"
+}
+```
+
+Prefix: first three letters of the slug, uppercased, padded with `X` if shorter. If that prefix is already in another `project.json`, append a digit until it is unique.
+
+5. Replace `{{NAME}}`, `{{SLUG}}`, `{{PREFIX}}`, `{{WORKSPACE}}`, `{{DATE}}`, and `{{OPENCODE_DATA}}` in the copied files. `{{OPENCODE_DATA}}` is the absolute data directory printed by `opencode debug paths`.
+6. Create empty `docs/`, `internal/`, `media/`, and an empty `archived.md`.
+7. Write the binding files as Binding file describes. Then follow `references/workflows/git-identity.md` in that workspace. When that workflow is waiting for the owner to agree to the first commit, leave the queued rows unstarted.
+8. If `<data>/local-projects/_user/preferences.md` exists, show the owner its lines on this turn and leave the personal file unchanged. Copy a line into this project's `preferences.md` on a later turn, when the owner approves that line. A goal they already gave still spawns on this turn, except when `workflows/git-identity.md` is waiting for agreement to the first commit. Then the rows stay Queued.
+9. If a goal was given, queue it. When that goal is one workstream, it is `<PREFIX>-1` and `nextId` becomes 2. When it is several independent workstreams, name those pieces, give them consecutive ids from 1, and set `nextId` to one past the last. The owner does not have to list the pieces first. The turn procedure below starts a worker for each of those rows before the reply, except when `workflows/git-identity.md` is waiting for agreement to the first commit.
+
+## Every turn after the store exists
+
+This skill stays in effect for every later user message in this conversation, and for a wake that delivers a recorded worker's background result, a background shell completion notice, or an automation prompt for a subscription. A later message does not run `/oc-local-project` again. When the store's `project.json` has `"archived": true`, run no workflow: for a spontaneous wake send nothing and stop, except that on a subscription-prompt wake, when this session can manage the automation and it is still active, it pauses it and marks its Watching row `paused by archive` only when the pause call succeeded and returned `paused`, the row has no existing pause marker (`paused by owner`, `paused by owner stop`, or `paused by archive`), and it is not marked `delete failed`; otherwise leave the marker unchanged and tell the owner. For an owner message tell the owner the store is archived and stop. Otherwise, before that reply, read the store. Do not answer it as an ordinary coding session. A session started later in this workspace loads `<workspace>/.opencode/oc-local-project.md` at start.
+
+1. Copy `references/workflows/` and `references/principles/` over the store's copies before reading `preferences.md`. Never replace `preferences.md`; the Workspace relocation edits only the folder path in it. Then read `handoff.md`, `notes.md`, and `preferences.md`. Follow `preferences.md`. Only on this session's first read of the store or on a turn started by an owner message, and never on a spontaneous wake from a worker result, shell completion notice, or subscription prompt, when no `owner stop` line is present and Watching rows record subscription automation ids whose recorded owner is not this session, follow Moving or replacing the creator in `workflows/subscriptions.md` before other work. A wake that delivers a recorded worker's background result, or that worker's watcher completion notice, follows `workflows/worker-finish.md` before the reply. When the wake is an automation prompt for a subscription, follow `workflows/subscriptions.md` for that tick. On every turn, follow the In Progress check in `workflows/worker-finish.md`. When `workflows/git-identity.md` is waiting for the owner to agree to the first commit, leave the rows Queued and do not spawn.
+2. On resume, rewrite the binding files as Binding file describes. Skip those writes when the store is archived. On the turn the store was created, spawn a worker for each goal queued in that turn when `preferences.md` allows a spawn, Workspace allows a spawn, and `workflows/git-identity.md` is not waiting for agreement to the first commit. If it does not, leave those rows Queued and tell the owner. On a later turn, carry out the owner's instruction the way `preferences.md` describes. When that message agrees to the first commit and the commit succeeds, follow `workflows/git-identity.md` for that spawn and do not spawn those rows again from this step. A spawn follows the store's `workflows/git-identity.md` in the repository that worker will edit.
+3. Update `notes.md` and `handoff.md` before you reply.
