@@ -26,13 +26,15 @@ An OpenCode V2 port of [TestaAnon/local-project](https://github.com/TestaAnon/lo
 
 The command switches the session to the `oc-local-project` agent. Stores live in `<opencode data>/local-projects/<slug>/` (`opencode debug paths` prints the data path). A session started later in a bound workspace loads `.opencode/oc-local-project.md`, which tells it to load this skill and call `oc_lp_project` action `attach`. If the workspace folder was already open in the running OpenCode server before the binding file was created or recreated, run `/reload` (or restart OpenCode) first; only a folder opened afterward picks the file up automatically.
 
+A store from the earlier prose-only version (no `state.json`) is listed under `legacy`; `/oc-local-project import <slug>` migrates it, backs up old notes/handoff/preferences (`*-legacy.md`), writes the current plugin-aware `preferences.md` template, and rewrites the binding. Old shell watchers/automations are reported but not re-armed.
+
 ## How it works
 
 The plugin's tools are gated by the `oc_lp` permission and are intended for the coordinator only:
 
 | Tool | Purpose |
 | --- | --- |
-| `oc_lp_project` | Create/list/attach projects, archive/unarchive, owner stop/continue, add/remove extra workspaces, write bindings. |
+| `oc_lp_project` | Create/list/attach projects, read-only `status`, `import` a legacy prose store, archive/unarchive, owner stop/continue, add/remove extra workspaces, write bindings. |
 | `oc_lp_task` | Queue, inspect, and update tasks; accept, cancel, answer owner questions, record decisions. |
 | `oc_lp_worker` | Spawn a worker into a worktree, steer/resume/answer it, or replace it after two redirects; handles attempt tokens, reports, and rollback. |
 | `oc_lp_watch` | Local timers for keep-ready PR watches, subscriptions, and overnight report time. |
@@ -53,7 +55,7 @@ Key differences from a prose-only port:
 - `state.json` — structured project, task, worker, watch, and decision state (plugin-owned).
 - `project.json`, `notes.md`, `handoff.md` — generated readable summaries (do not edit by hand).
 - `preferences.md` — project standing rules copied from the plugin template; edit only to add owner rules.
-- `principles/workers.md`, `principles/boundaries.md` — copies of the pasted worker rules.
+- `principles/workers.md`, `principles/boundaries.md` — worker rule copies that the plugin pastes into each new kickoff; edit them to customize future spawns in this project.
 - `docs/`, `internal/`, `media/`, `archived.md` — owner docs, evidence, clips, old notes.
 
 ## Credits

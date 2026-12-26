@@ -35,6 +35,23 @@ describe("cron", () => {
     const next = nextCronAfter("*/15 8,20 * * 7", "UTC", Date.UTC(2026, 0, 1, 0, 0))
     expect(next).toBe(Date.UTC(2026, 0, 4, 8, 0))
   })
+
+  test("treats star-prefixed day fields as wildcards for Vixie combination", () => {
+    // 2026-01-02 is Friday; with `*/1` in day-of-month the weekday restriction must still apply.
+    const next = nextCronAfter("0 9 */1 * 1-5", "UTC", Date.UTC(2026, 0, 2, 10, 0))
+    expect(next).toBe(Date.UTC(2026, 0, 5, 9, 0))
+    // Both day fields restricted: either may match (OR).
+    const either = nextCronAfter("0 9 15 * 1", "UTC", Date.UTC(2026, 0, 2, 10, 0))
+    expect(either).toBe(Date.UTC(2026, 0, 5, 9, 0))
+  })
+
+  test("finds a leap-day schedule years ahead and rejects impossible dates", () => {
+    const next = nextCronAfter("0 0 29 2 *", "UTC", Date.UTC(2026, 11, 26, 0, 0))
+    expect(next).toBe(Date.UTC(2028, 1, 29, 0, 0))
+    expect(nextCronAfter("0 0 31 2 *", "UTC", Date.UTC(2026, 0, 1, 0, 0))).toBeNull()
+    expect(() => parseCron("*/2/3 * * * *")).toThrow()
+    expect(() => parseCron("*/1e1 * * * *")).toThrow()
+  })
 })
 
 describe("trigger scheduling", () => {

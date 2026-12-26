@@ -52,6 +52,7 @@ $src = (Get-Location).Path
 $dst = Join-Path $HOME '.config\opencode'
 New-Item -ItemType Directory -Force -Path (Join-Path $dst 'plugins'), (Join-Path $dst 'skills'), (Join-Path $dst 'agents'), (Join-Path $dst 'commands') | Out-Null
 if (Test-Path (Join-Path $dst 'plugins\oc-local-project')) { Remove-Item -Recurse -Force (Join-Path $dst 'plugins\oc-local-project') }
+if (Test-Path (Join-Path $dst 'skills\oc-local-project')) { Remove-Item -Recurse -Force (Join-Path $dst 'skills\oc-local-project') }
 Copy-Item -Recurse -Force (Join-Path $src 'plugins\oc-local-project') (Join-Path $dst 'plugins')
 Copy-Item -Recurse -Force (Join-Path $src 'skills\oc-local-project') (Join-Path $dst 'skills')
 Copy-Item -Force (Join-Path $src 'agents\*.md') (Join-Path $dst 'agents')
@@ -82,7 +83,15 @@ cp commands/oc-local-project.md "$dst/commands/"
 
 ### Upgrading from the earlier prose-only version
 
-The earlier version had a `skills/oc-local-project/references/` tree and no plugin. Replace the old skill with this one, copy the plugin directory, and keep the newer agent files (the worker agent now also denies `oc_lp`). Old stores have no `state.json` and are not migrated; start a new project store or keep the old files for reference.
+The earlier version had a `skills/oc-local-project/references/` tree and no plugin. Replace the old skill with this one (the PowerShell and POSIX snippets above delete the old skill directory first so stale `references/` files do not remain), copy the plugin directory, and keep the newer agent files (the worker agent now also denies `oc_lp`).
+
+Old stores have `project.json`, `notes.md`, `handoff.md`, `preferences.md`, `principles/`, and `workflows/` but no `state.json`. The plugin lists them under `legacy` instead of silently ignoring them, and refuses to overwrite one with `new`. Migrate each one with:
+
+```text
+/oc-local-project import <slug>
+```
+
+Import backs up old `notes.md`, `handoff.md`, and `preferences.md` as `notes-legacy.md`, `handoff-legacy.md`, and `preferences-legacy.md`, writes the current plugin-aware `preferences.md` template (so the old prose rules do not conflict with the plugin workflow), replaces the old `principles/` copies with the current templates, parses tasks/workers/decisions/owner questions into `state.json`, regenerates the readable files, and rewrites the workspace binding to the plugin format. Review `preferences-legacy.md` for custom owner rules and copy any still wanted into `preferences.md`. Old shell watchers and OpenCode automations are reported but not re-armed; future worker completions are handled by the plugin's idle hook. If a legacy binding points at a removed skill path and you do not want to import the store, remove or replace that `.opencode/oc-local-project.md` manually. After creating/restoring a binding in an already-open folder, run `/reload` or restart OpenCode.
 
 ## Usage
 
@@ -93,6 +102,7 @@ The earlier version had a `skills/oc-local-project/references/` tree and no plug
 /oc-local-project
 /oc-local-project list
 /oc-local-project list archived
+/oc-local-project import login
 /oc-local-project archive login
 /oc-local-project unarchive login
 ```
@@ -103,7 +113,7 @@ Stores live in `<opencode data>/local-projects/<slug>/` (`opencode debug paths` 
 
 | Tool | Actions |
 | --- | --- |
-| `oc_lp_project` | `list`, `create`, `attach`, `archive`, `unarchive`, `stop`, `continue`, `add_workspace`, `remove_workspace`, `write_bindings` |
+| `oc_lp_project` | `list`, `create`, `attach`, `status` (read-only), `import` (migrate legacy store), `archive`, `unarchive`, `stop`, `continue`, `add_workspace`, `remove_workspace`, `write_bindings` |
 | `oc_lp_task` | `list`, `get`, `create`, `update`, `set_status`, `answer`, `add_decision` |
 | `oc_lp_worker` | `spawn`, `steer`, `replace`, `result` |
 | `oc_lp_watch` | `list`, `add_pr`, `add_subscription`, `pause`, `resume`, `remove`, `set_report`, `clear_report` |
@@ -118,19 +128,19 @@ The plugin source runs inside OpenCode's bundled Bun runtime with only Node buil
 
 ```sh
 cd plugins/oc-local-project
-bun test
+bun test --timeout 30000
 ```
 
-The tests create temporary git repositories and fake OpenCode session contexts; they cover project creation, spawn/finish/steer/replace cycles, owner questions and answers, failed steer/rollback behavior, stop/continue, archive/unarchive (including stop-then-archive), timers, initial-commit approval, cleanup, and schedule parsing.
+The tests create temporary git repositories and fake OpenCode session contexts; they cover project creation, legacy-store import, binding ownership, spawn/finish/steer/replace cycles, model inheritance/replacement, failed steer/replacement rollback, owner questions and answers, stop/continue, archive/unarchive (including stop-then-archive), timer retry/expiry, initial-commit approval, cleanup, and schedule parsing (including star-prefixed day fields and leap-day cron).
 
 ## Notes and limits
 
 - This is a local-only adaptation. Cloud VMs, cloud store sync, multiplayer/team projects, and hosted notification connectors are intentionally out of scope.
-- Timers live inside the OpenCode server process. Nothing runs while OpenCode is closed; when the plugin loads again, armed timers are re-armed and a recurring slot that fell due during downtime fires once late before returning to its schedule.
-- PR checks and merges require an authenticated `gh` CLI and a GitHub remote. `gh pr checks` needs a `gh` version that supports `--json`; CI comparison uses the latest run on the base branch.
-- Worker isolation relies on the plugin-created worktree, the `oc-local-project-worker` agent permissions, and the worker kickoff rules. The worker agent denies `question`, `subagent`, `execute`, `codemode`, and `oc_lp`.
-- Subscription intervals have a one-minute minimum; PR keep-ready intervals default to 15 minutes. Cron schedules support five fields (minute, hour, day-of-month, month, day-of-week) with optional IANA time zone.
-- The plugin stores state in `state.json` with file locking and atomic writes; do not edit `state.json`, `notes.md`, or `handoff.md` by hand.
+- Timers live inside the OpenCode server process. Nothing runs while OpenCode is closed; when the plugin loads again, armed timers are re-armed and a recurring slot that fell due during downtime fires once late before returning to its schedule. A failed synthetic delivery is retried about once a minute without losing a one-off or report wake.
+- PR checks and merges require an authenticated `gh` CLI and a GitHub remote. `gh pr checks` needs a `gh` version that supports `--json`. CI comparison uses same-workflow job results from the base branch's run on the exact fetched base commit; draft PRs, pending checks, and `no checks reported` do not count as ready unless `allowNoChecks: true` is passed deliberately for a repository with no CI. Merge re-reads the PR state/head and uses `--match-head-commit` pinned to the checked head, and requires the task to be in For Review.
+- Worker isolation relies on the plugin-created worktree, the `oc-local-project-worker` agent permissions, and the worker kickoff rules. The worker agent denies `question`, `subagent`, `execute`, `codemode`, and `oc_lp`. A worker spawned without an explicit `model` uses its agent's configured model or inherits the coordinator session's model; the effective model is stored for replacements.
+- Subscription intervals have a one-minute minimum; PR keep-ready intervals default to 15 minutes. Cron schedules support five fields (minute, hour, day-of-month, month, day-of-week) with optional IANA time zone; an `expires` deadline is itself a timer, and a leap-day cron is found up to eight years ahead.
+- The plugin stores state in `state.json` with ownership-tokened file locking, a heartbeat for long operations, and atomic writes; do not edit `state.json`, `notes.md`, or `handoff.md` by hand.
 
 ## Credits
 

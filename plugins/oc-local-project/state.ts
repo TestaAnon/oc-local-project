@@ -35,6 +35,7 @@ export interface WorkerRecord {
   sessionID: string
   ownerSessionID: string
   agent: string
+  model?: { providerID: string; id: string; variant?: string } | null
   attempt: number
   redirects: number
   status: "starting" | "running" | "finished" | "stopped" | "cancelled" | "replaced"
@@ -88,6 +89,7 @@ export interface TaskRecord {
   updatedAt: number
   cleanedAt?: number | null
   remainingBranches?: string[]
+  holdBranch?: string | null
 }
 
 export interface PrWatch {
@@ -101,8 +103,10 @@ export interface PrWatch {
   nextDueAt: number
   paused?: PauseReason | null
   active: boolean
+  ended?: boolean
   lastTickAt?: number | null
   lastError?: string | null
+  retryAt?: number | null
   createdAt: number
 }
 
@@ -122,6 +126,7 @@ export interface SubscriptionWatch {
   ownerSessionID?: string | null
   lastFiredAt?: number | null
   lastError?: string | null
+  retryAt?: number | null
   createdAt: number
 }
 
@@ -131,6 +136,8 @@ export interface ReportWatch {
   at: number
   paused?: PauseReason | null
   ended?: boolean
+  retryAt?: number | null
+  lastError?: string | null
   createdAt: number
 }
 
@@ -499,11 +506,14 @@ Otherwise, load the \`oc-local-project\` skill with the skill tool if it is not 
 }
 
 export function bindingNamesStore(content: string, storeDir: string, slug: string): boolean {
-  const norm = content.toLowerCase().replace(/\\/g, "/")
-  const store = toPosix(storeDir).toLowerCase().replace(/\\/g, "/")
-  if (norm.includes(store)) return true
-  const slugLine = new RegExp(`(?:^-\\s*slug:\\s*\`?${slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\`?\\s*$)|(?:store slug:\\s*\`?${slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\`?)`, "im")
-  return slugLine.test(content)
+  const parsed = bindingSlugFromContent(content)
+  if (parsed.store) return samePath(parsed.store, storeDir)
+  const backtickedPaths = [...content.matchAll(/`([^`\n]+)`/g)]
+    .map((m) => m[1].trim())
+    .filter((p) => /[\\/]local-projects[\\/][^\\/`]+[\\/]?$/i.test(p))
+  if (backtickedPaths.length > 0) return backtickedPaths.some((p) => samePath(p, storeDir))
+  if (parsed.slug) return parsed.slug.toLowerCase() === slug.toLowerCase()
+  return false
 }
 
 export async function writeBinding(dirInput: string, storeDir: string, state: ProjectState): Promise<{ path: string; written: boolean; reason?: string }> {

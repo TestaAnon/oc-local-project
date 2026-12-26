@@ -62,6 +62,7 @@ import {
 } from "./gitops"
 import {
   type PauseReason,
+  type PrRef,
   type PrWatch,
   type ProjectState,
   type ReportWatch,
@@ -91,6 +92,7 @@ import {
   writeBinding,
 } from "./state"
 import { buildKickoff, buildSteerPrompt, loadTemplate } from "./kickoff"
+import { legacySummary, parseLegacyStore } from "./legacy"
 
 export interface Caller {
   sessionID: string
@@ -111,6 +113,50 @@ function firstLine(text: string | null | undefined): string | null {
   const cleaned = text.replace(/^\uFEFF/, "")
   const line = cleaned.split(/\r?\n/, 1)[0]?.trim() ?? ""
   return line.length > 0 ? line : null
+}
+
+function textField(value: any): string {
+  if (typeof value === "string") return value
+  if (value === undefined || value === null) return ""
+  return String(value)
+}
+
+function normalizePr(input: any): PrRef | null {
+  if (input === null || input === undefined || input === "") return null
+  if (typeof input === "number") {
+    return Number.isFinite(input) && input > 0 ? { number: Math.trunc(input) } : null
+  }
+  if (typeof input === "string") {
+    const s = input.trim()
+    if (!s || /^none$/i.test(s)) return null
+    if (/^\d+$/.test(s) && Number(s) > 0) return { number: Number(s) }
+    const m = /\/pull\/(\d+)/.exec(s)
+    if (m) return { number: Number(m[1]), url: s }
+    return null
+  }
+  if (typeof input === "object") {
+    const out: PrRef = {}
+    if (input.number !== undefined && input.number !== null && input.number !== "") {
+      const n = Number(input.number)
+      if (!Number.isInteger(n) || n <= 0) return null
+      out.number = n
+    }
+    if (typeof input.url === "string" && input.url.trim()) {
+      out.url = input.url.trim()
+      if (!out.number) {
+        const m = /\/pull\/(\d+)/.exec(out.url)
+        if (m) out.number = Number(m[1])
+      }
+    }
+    if (typeof input.repo === "string" && input.repo.trim()) out.repo = absPath(input.repo)
+    if (input.mergedAt !== undefined) out.mergedAt = input.mergedAt
+    return Object.keys(out).length > 0 ? out : null
+  }
+  return null
+}
+
+function pathInList(list: string[], p: string): boolean {
+  return list.some((x) => samePath(x, p))
 }
 
 function lastAssistantText(messages: any[]): string {
@@ -221,9 +267,16 @@ export class ProjectService {
     }
   }
 
-  async notifyCoordinator(state: ProjectState, task: TaskRecord | null, text: string, description: string): Promise<{ ok: boolean; error?: string }> {
+  async notifyCoordinator(
+    state: ProjectState,
+    task: TaskRecord | null,
+    text: string,
+    description: string,
+    fallbackSessionID?: string | null,
+  ): Promise<{ ok: boolean; error?: string }> {
     const candidates: string[] = []
     if (state.coordinatorSessionID) candidates.push(state.coordinatorSessionID)
+    if (fallbackSessionID && !candidates.includes(fallbackSessionID)) candidates.push(fallbackSessionID)
     if (task?.worker?.ownerSessionID && !candidates.includes(task.worker.ownerSessionID)) candidates.push(task.worker.ownerSessionID)
     if (candidates.length === 0) return { ok: false, error: "no coordinator session is recorded" }
     let lastError: string | undefined
@@ -450,7 +503,9 @@ export class ProjectService {
     const action = String(args?.action ?? "status")
     if (action === "list") return this.listProjects(Boolean(args?.archived))
     if (action === "create") return this.createProject(caller, args ?? {})
-    if (action === "attach" || action === "status" || action === "open") return this.attachProject(caller, args ?? {})
+    if (action === "attach" || action === "open") return this.attachProject(caller, args ?? {})
+    if (action === "status") return this.statusProject(caller, args ?? {})
+    if (action === "import" || action === "migrate") return this.importLegacyProject(caller, args ?? {})
     if (action === "archive") return this.archiveProject(caller, args ?? {})
     if (action === "unarchive") return this.unarchiveProject(caller, args ?? {})
     if (action === "stop") return this.stopProject(caller, args ?? {})
@@ -461,12 +516,33 @@ export class ProjectService {
     throw new Error(`Unknown project action '${action}'.`)
   }
 
+  private async listLegacyProjects(): Promise<any[]> {
+    const root = projectsRoot(this.dataDir)
+    let entries: any[] = []
+    try {
+      entries = await fsp.readdir(root, { withFileTypes: true })
+    } catch {
+      return []
+    }
+    const out: any[] = []
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name === "_user" || e.name.startsWith(".")) continue
+      const dir = path.join(root, e.name)
+      if (await exists(path.join(dir, "state.json"))) continue
+      if (!(await exists(path.join(dir, "project.json")))) continue
+      const project = await readJson<any>(path.join(dir, "project.json"), null)
+      if (project && typeof project === "object") out.push(legacySummary(project, e.name, dir))
+    }
+    return out.sort((a, b) => String(a.slug).localeCompare(String(b.slug)))
+  }
+
   private async listProjects(archivedOnly = false): Promise<ToolResult> {
     const all = await loadAllStates(this.dataDir)
     const out = all
       .filter((x) => (archivedOnly ? x.state.archived : !x.state.archived))
       .map((x) => ({ ...projectSummary(x.state), store: toPosix(x.store.dir) }))
-    return { ok: true, projects: out, showArchived: archivedOnly }
+    const legacy = (await this.listLegacyProjects()).filter((x) => (archivedOnly ? x.archived : !x.archived))
+    return { ok: true, projects: out, legacy, showArchived: archivedOnly }
   }
 
   private async createProject(caller: Caller, args: any): Promise<ToolResult> {
@@ -479,7 +555,17 @@ export class ProjectService {
 
     return withFileLock(this.globalLockPath(), async () => {
       const store = storePaths(this.dataDir, slug)
-      if (await exists(store.dir)) return { ok: false, error: `A project store already exists for '${slug}'.` }
+      if (await exists(store.dir)) {
+        const hasState = await exists(path.join(store.dir, "state.json"))
+        const hasLegacyProject = await exists(path.join(store.dir, "project.json"))
+        if (!hasState && hasLegacyProject) {
+          return {
+            ok: false,
+            error: `A legacy project store exists for '${slug}'. Run oc_lp_project action "import" with slug "${slug}" to migrate it into the plugin format.`,
+          }
+        }
+        return { ok: false, error: `A project store already exists for '${slug}'.` }
+      }
       if (!(await exists(workspace))) {
         await ensureDir(workspace)
       } else if (!(await isDirectory(workspace))) {
@@ -508,13 +594,6 @@ export class ProjectService {
         prefix = `${basePrefix}${suffix++}`
       }
 
-      await ensureDir(store.dir)
-      await ensureDir(store.docs)
-      await ensureDir(store.internal)
-      await ensureDir(store.media)
-      await ensureDir(path.join(store.dir, "principles"))
-      await fsp.writeFile(store.archived, "", "utf8")
-
       const date = dateString()
       const context = {
         "{{NAME}}": slug,
@@ -531,11 +610,8 @@ export class ProjectService {
         return out
       }
       const prefs = await loadTemplate(this.templatesDir, "preferences.md")
-      await fsp.writeFile(store.preferences, fillTemplate(prefs), "utf8")
       const workers = await loadTemplate(this.templatesDir, "workers.md")
       const boundaries = await loadTemplate(this.templatesDir, "boundaries.md")
-      await fsp.writeFile(path.join(store.dir, "principles", "workers.md"), workers, "utf8")
-      await fsp.writeFile(path.join(store.dir, "principles", "boundaries.md"), boundaries, "utf8")
 
       const state = emptyState({ slug, prefix, workspace, coordinatorSessionID: caller.sessionID })
       const now = Date.now()
@@ -548,13 +624,13 @@ export class ProjectService {
         state.tasks.push({
           id,
           title,
-          goal: data.goal ?? title,
-          doneBar: data.doneBar ?? "",
-          constraints: data.constraints ?? "",
+          goal: data.goal !== undefined ? textField(data.goal) : title,
+          doneBar: textField(data.doneBar),
+          constraints: textField(data.constraints),
           status: "Queued",
           form: data.form === "shared" ? "shared" : "worktree",
           repo: data.repo ? absPath(String(data.repo)) : workspace,
-          pr: data.pr ?? null,
+          pr: normalizePr(data.pr),
           shipPr: Boolean(data.shipPr),
           joins: Array.isArray(data.joins) ? data.joins.map(String) : [],
           parentId: data.parentId ?? null,
@@ -563,9 +639,6 @@ export class ProjectService {
         })
       }
       state.lastUpdate = `${date} — store created.`
-      await saveState(store.dir, state)
-
-      const bindings = await writeAllBindings(store.dir, state)
 
       let gitIdentity: any = null
       let needsApproval = false
@@ -580,11 +653,36 @@ export class ProjectService {
             secrets: idRes.secrets ?? [],
             createdGitignore: Boolean(idRes.createdGitignore),
           }
-          await saveState(store.dir, state)
         } else if (!idRes.ok) {
-          return { ok: true, project: projectSummary(state), store: toPosix(store.dir), bindings, gitIdentity, warning: idRes.message }
+          return { ok: false, error: idRes.message ?? "git identity check failed", repo: workspace }
         }
       }
+
+      let bindings: any[] = []
+      let createdStore = false
+      try {
+        await ensureDir(store.dir)
+        createdStore = true
+        await ensureDir(store.docs)
+        await ensureDir(store.internal)
+        await ensureDir(store.media)
+        await ensureDir(path.join(store.dir, "principles"))
+        await fsp.writeFile(store.archived, "", "utf8")
+        await fsp.writeFile(store.preferences, fillTemplate(prefs), "utf8")
+        await fsp.writeFile(path.join(store.dir, "principles", "workers.md"), workers, "utf8")
+        await fsp.writeFile(path.join(store.dir, "principles", "boundaries.md"), boundaries, "utf8")
+        await withFileLock(store.lock, async () => {
+          await saveState(store.dir, state)
+          bindings = await writeAllBindings(store.dir, state)
+        })
+      } catch (err) {
+        if (createdStore) await fsp.rm(store.dir, { recursive: true, force: true }).catch(() => {})
+        throw err
+      }
+
+      const approvalFiles = needsApproval ? state.pendingInitialCommit?.files ?? [] : []
+      const approvalSecrets = needsApproval ? state.pendingInitialCommit?.secrets ?? [] : []
+      const approvalGitignore = needsApproval ? Boolean(state.pendingInitialCommit?.createdGitignore) : false
       return {
         ok: true,
         project: projectSummary(state),
@@ -597,12 +695,13 @@ export class ProjectService {
               identity: gitIdentity.identity ?? null,
               needsApproval,
               files: gitIdentity.files ?? [],
-              secrets: gitIdentity.secrets ?? [],
-              createdGitignore: Boolean(gitIdentity.createdGitignore),
+              secrets: [...new Set([...(gitIdentity.secrets ?? []), ...approvalSecrets])],
+              createdGitignore: Boolean(gitIdentity.createdGitignore) || approvalGitignore,
               message: gitIdentity.message,
             }
           : null,
         needsInitialCommitApproval: needsApproval,
+        ...(needsApproval ? { files: approvalFiles, secrets: approvalSecrets, createdGitignore: approvalGitignore } : {}),
       }
     })
   }
@@ -671,6 +770,138 @@ export class ProjectService {
     return out
   }
 
+  private async statusProject(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const store = storePaths(this.dataDir, ref.slug)
+    const { state } = await this.currentState(ref.slug)
+    const openTasks = state.tasks.filter((t) => t.status !== "Done" && t.status !== "Canceled")
+    return {
+      ok: true,
+      readOnly: true,
+      project: projectSummary(state),
+      store: toPosix(store.dir),
+      archived: state.archived,
+      ownerStop: state.ownerStop,
+      coordinatorSessionID: state.coordinatorSessionID ?? null,
+      tasks: openTasks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        form: t.form,
+        repo: t.repo,
+        checkout: t.checkout ?? null,
+        worker: taskWorkerSummary(t),
+        awaitingOwner: Boolean(t.awaitingOwner),
+        ownerQuestion: t.ownerQuestion ?? null,
+        archiveStopped: Boolean(t.archiveStopped),
+        stoppedByOwner: Boolean(t.stoppedByOwner),
+        pr: t.pr ?? null,
+        joins: t.joins ?? [],
+      })),
+      forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => t.id),
+      queued: state.tasks.filter((t) => t.status === "Queued").map((t) => t.id),
+      dueWatches: await this.armedWatches(state),
+      pendingInitialCommit: state.pendingInitialCommit ?? null,
+    }
+  }
+
+  private async importLegacyProject(caller: Caller, args: any): Promise<ToolResult> {
+    const rawSlug = String(args?.slug ?? args?.name ?? "").trim()
+    const v = validateSlug(rawSlug)
+    if (!v.ok) return { ok: false, error: v.error }
+    const slug = v.slug
+    return withFileLock(this.globalLockPath(), async () => {
+      const root = projectsRoot(this.dataDir)
+      let entries: any[] = []
+      try {
+        entries = await fsp.readdir(root, { withFileTypes: true })
+      } catch {}
+      let legacyDir: string | null = null
+      for (const e of entries) {
+        if (!e.isDirectory() || e.name === "_user" || e.name.startsWith(".")) continue
+        const dir = path.join(root, e.name)
+        if (await exists(path.join(dir, "state.json"))) continue
+        const project = await readJson<any>(path.join(dir, "project.json"), null)
+        if (!project) continue
+        const names = [e.name, normalizeSlug(String(project.slug ?? "")), normalizeSlug(String(project.name ?? ""))]
+        if (names.includes(slug)) {
+          legacyDir = dir
+          break
+        }
+      }
+      if (!legacyDir) {
+        const state = storePaths(this.dataDir, slug)
+        if (await exists(state.state)) return { ok: false, error: `Project '${slug}' already uses state.json; use attach instead of import.` }
+        return { ok: false, error: `No legacy project store (project.json without state.json) was found for '${slug}'.` }
+      }
+      let finalDir = storePaths(this.dataDir, slug).dir
+      if (!samePath(legacyDir, finalDir)) {
+        if (await exists(finalDir)) return { ok: false, error: `Cannot rename legacy store ${legacyDir}: ${finalDir} already exists.` }
+        await fsp.rename(legacyDir, finalDir)
+      }
+      const parsed = await parseLegacyStore(finalDir)
+      const state = parsed.state
+      state.slug = slug
+      if (!state.coordinatorSessionID) state.coordinatorSessionID = caller.sessionID
+      const backups: string[] = []
+      for (const name of ["notes.md", "handoff.md", "preferences.md"]) {
+        const src = path.join(finalDir, name)
+        const dst = path.join(finalDir, name.replace(/\.md$/i, "-legacy.md"))
+        if ((await exists(src)) && !(await exists(dst))) {
+          await fsp.copyFile(src, dst)
+          backups.push(dst)
+        }
+      }
+      const oldPrefsBackup = path.join(finalDir, "preferences-legacy.md")
+      if (await exists(oldPrefsBackup)) {
+        parsed.warnings.push(
+          "Old preferences.md was preserved as preferences-legacy.md and replaced with the plugin-aware template; review the backup for custom owner rules and copy any you still want into preferences.md.",
+        )
+      }
+      const prefsTpl = await loadTemplate(this.templatesDir, "preferences.md")
+      const prefContext: Record<string, string> = {
+        "{{NAME}}": state.name,
+        "{{SLUG}}": state.slug,
+        "{{PREFIX}}": state.prefix,
+        "{{WORKSPACE}}": state.workspace,
+        "{{DATE}}": dateString(),
+        "{{STORE}}": toPosix(finalDir),
+        "{{OPENCODE_DATA}}": toPosix(this.dataDir),
+      }
+      let filledPrefs = prefsTpl
+      for (const [key, value] of Object.entries(prefContext)) filledPrefs = filledPrefs.replaceAll(key, value)
+      await fsp.writeFile(path.join(finalDir, "preferences.md"), filledPrefs, "utf8")
+      const workers = await loadTemplate(this.templatesDir, "workers.md")
+      const boundaries = await loadTemplate(this.templatesDir, "boundaries.md")
+      await ensureDir(path.join(finalDir, "principles"))
+      await ensureDir(path.join(finalDir, "docs"))
+      await ensureDir(path.join(finalDir, "internal"))
+      await ensureDir(path.join(finalDir, "media"))
+      if (!(await exists(path.join(finalDir, "archived.md")))) await fsp.writeFile(path.join(finalDir, "archived.md"), "", "utf8")
+      await fsp.writeFile(path.join(finalDir, "principles", "workers.md"), workers, "utf8")
+      await fsp.writeFile(path.join(finalDir, "principles", "boundaries.md"), boundaries, "utf8")
+      state.lastUpdate = `${dateString()} — imported from the legacy prose store.`
+      let bindings: any[] = []
+      await withFileLock(path.join(finalDir, ".lock"), async () => {
+        await saveState(finalDir, state)
+        bindings = await writeAllBindings(finalDir, state)
+      })
+      return {
+        ok: true,
+        migrated: true,
+        project: projectSummary(state),
+        store: toPosix(finalDir),
+        tasks: state.tasks.map(taskDisplay),
+        bindings,
+        backups,
+        warnings: parsed.warnings,
+        legacyWatchers: parsed.legacyWatchers,
+        message:
+          "The legacy store is now a plugin-managed store. Old shell watchers/automations are not re-armed; the plugin's worker idle hook handles future completions. Tell the owner to reload/restart OpenCode so old cached instructions are replaced.",
+      }
+    })
+  }
+
   private async archiveProject(caller: Caller, args: any): Promise<ToolResult> {
     const ref = await this.resolveProjectRef(args.slug, caller)
     const slug = ref.slug
@@ -681,11 +912,20 @@ export class ProjectService {
       const stoppedTasks: string[] = []
       for (const w of state.watches) {
         if (isSubWatch(w)) {
-          if (!w.ended && !w.paused) w.paused = "archive"
+          if (!w.ended && !w.paused) {
+            w.paused = "archive"
+            w.retryAt = null
+          }
         } else if (isPrWatch(w)) {
-          if (!w.paused) w.paused = "archive"
+          if (!w.paused) {
+            w.paused = "archive"
+            w.retryAt = null
+          }
         } else if (isReportWatch(w)) {
-          if (!w.ended && !w.paused) w.paused = "archive"
+          if (!w.ended && !w.paused) {
+            w.paused = "archive"
+            w.retryAt = null
+          }
         }
       }
       for (const task of state.tasks) {
@@ -729,15 +969,26 @@ export class ProjectService {
         task.archiveStopped = true
         stoppedTasks.push(task.id)
       }
-      await removeBindings(store.dir, state)
+      const removedBindings = await removeBindings(store.dir, state)
       await this.writeProjectDocs(store, state, `${dateString()} — archived.`)
       const pausedSubscriptions = state.watches.filter((w) => isSubWatch(w) && w.paused === "archive").map((w) => w.id)
+      const pausedWatches = state.watches
+        .filter((w) => w.paused === "archive")
+        .map((w) => ({
+          id: w.id,
+          kind: w.kind,
+          ...(isSubWatch(w) ? { name: w.name } : {}),
+          ...(isPrWatch(w) ? { taskId: w.taskId, pr: w.pr } : {}),
+          ...(isReportWatch(w) ? { at: w.at } : {}),
+        }))
       return {
         ok: true,
         archived: true,
         stoppedTasks,
         keptOwnerQuestions,
         pausedSubscriptions,
+        pausedWatches,
+        removedBindings,
         interrupted: toInterrupt,
       }
     })
@@ -772,6 +1023,7 @@ export class ProjectService {
       for (const w of state.watches) {
         if (w.paused === "archive") {
           w.paused = null
+          ;(w as any).retryAt = null
           if (isSubWatch(w)) {
             w.nextDueAt = w.ended ? null : nextSlotAfter(w.trigger, w.nextDueAt, now)
           } else if (isPrWatch(w)) {
@@ -827,6 +1079,7 @@ export class ProjectService {
         if (watchIsEnded(w)) continue
         if (w.paused === "owner" || w.paused === "archive" || w.paused === "stop") continue
         w.paused = "stop"
+        ;(w as any).retryAt = null
       }
       const stopped: string[] = []
       for (const task of state.tasks) {
@@ -865,12 +1118,13 @@ export class ProjectService {
     const resumed: { taskId: string; ok: boolean; error?: string }[] = []
     const phase = await this.withProject(slug, async (state, store) => {
       if (state.archived) return { error: "The project is archived. Unarchive it before continuing." as string, resumeTasks: [] as string[] }
-      if (!state.ownerStop) return { already: true, resumeTasks: [] as string[] }
+      const wasStopped = state.ownerStop
       state.ownerStop = false
       const now = Date.now()
       for (const w of state.watches) {
         if (w.paused === "stop") {
           w.paused = null
+          ;(w as any).retryAt = null
           if (isSubWatch(w)) w.nextDueAt = w.ended ? null : nextSlotAfter(w.trigger, w.nextDueAt, now)
           else if (isPrWatch(w)) w.nextDueAt = now + w.intervalMs
           else if (isReportWatch(w) && w.at <= now) w.at = now
@@ -882,6 +1136,7 @@ export class ProjectService {
           resumeTasks.push(t.id)
         }
       }
+      if (!wasStopped && resumeTasks.length === 0) return { already: true, resumeTasks: [] as string[] }
       await this.writeProjectDocs(store, state, `${dateString(now)} — continued by owner.`)
       return { resumeTasks }
     })
@@ -910,9 +1165,10 @@ export class ProjectService {
   }
 
   private async addWorkspace(caller: Caller, args: any): Promise<ToolResult> {
+    const rawPath = String(args.path ?? args.workspace ?? "").trim()
+    if (!rawPath) return { ok: false, error: "path is required" }
     const ref = await this.resolveProjectRef(args.slug, caller)
-    const repo = absPath(String(args.path ?? args.workspace ?? ""))
-    if (!repo) return { ok: false, error: "path is required" }
+    const repo = absPath(rawPath)
     if (!(await isGitCheckout(repo))) return { ok: false, error: `${repo} is not a git checkout.` }
     const result = await this.withProject(ref.slug, async (state, store) => {
       if (state.archived) return { ok: false, error: "The project is archived." }
@@ -932,8 +1188,10 @@ export class ProjectService {
   }
 
   private async removeWorkspace(caller: Caller, args: any): Promise<ToolResult> {
+    const rawPath = String(args.path ?? args.workspace ?? "").trim()
+    if (!rawPath) return { ok: false, error: "path is required" }
     const ref = await this.resolveProjectRef(args.slug, caller)
-    const repo = absPath(String(args.path ?? args.workspace ?? ""))
+    const repo = absPath(rawPath)
     const result = await this.withProject(ref.slug, async (state, store) => {
       const active = state.tasks.find((t) => taskIsActive(t.status) && samePath(t.repo, repo))
       if (active) return { ok: false, error: `Workspace ${repo} is used by active task ${active.id}.` }
@@ -1006,13 +1264,13 @@ export class ProjectService {
         const task: TaskRecord = {
           id,
           title,
-          goal: data.goal ?? title,
-          doneBar: data.doneBar ?? "",
-          constraints: data.constraints ?? "",
+          goal: data.goal !== undefined ? textField(data.goal) : title,
+          doneBar: textField(data.doneBar),
+          constraints: textField(data.constraints),
           status: "Queued",
           form: data.form === "shared" ? "shared" : "worktree",
           repo,
-          pr: data.pr ?? null,
+          pr: normalizePr(data.pr),
           shipPr: Boolean(data.shipPr),
           parentId: data.parentId ?? null,
           joins: Array.isArray(data.joins) ? data.joins.map(String) : [],
@@ -1033,10 +1291,10 @@ export class ProjectService {
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
       const patch = args.patch ?? args
-      if (typeof patch.title === "string" && patch.title.trim()) task.title = patch.title.trim()
-      if (typeof patch.goal === "string") task.goal = patch.goal
-      if (typeof patch.doneBar === "string") task.doneBar = patch.doneBar
-      if (typeof patch.constraints === "string") task.constraints = patch.constraints
+      if (patch.title !== undefined && String(patch.title).trim()) task.title = String(patch.title).trim()
+      if (patch.goal !== undefined) task.goal = textField(patch.goal)
+      if (patch.doneBar !== undefined) task.doneBar = textField(patch.doneBar)
+      if (patch.constraints !== undefined) task.constraints = textField(patch.constraints)
       if (patch.form === "shared" || patch.form === "worktree") task.form = patch.form
       if (typeof patch.repo === "string" && patch.repo.trim()) {
         const repo = absPath(patch.repo)
@@ -1047,18 +1305,14 @@ export class ProjectService {
       }
       if (patch.pr !== undefined) {
         if (patch.pr === null) task.pr = null
-        else if (typeof patch.pr === "object") {
-          task.pr = {
-            ...(task.pr ?? {}),
-            ...patch.pr,
-            ...(patch.pr.number !== undefined ? { number: Number(patch.pr.number) } : {}),
-            ...(patch.pr.repo ? { repo: absPath(String(patch.pr.repo)) } : {}),
-          }
-        } else if (typeof patch.pr === "number") task.pr = { ...(task.pr ?? {}), number: patch.pr }
-        else if (typeof patch.pr === "string" && /^\d+$/.test(patch.pr)) task.pr = { ...(task.pr ?? {}), number: Number(patch.pr) }
+        else {
+          const normalized = normalizePr(patch.pr)
+          if (!normalized) return { ok: false, error: "pr must be a positive pull request number, URL, object with number/url, or null." }
+          task.pr = { ...(task.pr ?? {}), ...normalized }
+        }
       }
       if (typeof patch.shipPr === "boolean") task.shipPr = patch.shipPr
-      if (typeof patch.doc === "string") task.doc = patch.doc
+      if (patch.doc !== undefined) task.doc = textField(patch.doc)
       if (Array.isArray(patch.joins)) task.joins = patch.joins.map(String)
       if (patch.parentId !== undefined) task.parentId = patch.parentId ? String(patch.parentId) : null
       task.updatedAt = Date.now()
@@ -1240,28 +1494,44 @@ export class ProjectService {
       const task = this.taskById(state, String(args.taskId ?? opts.taskIdOverride ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId ?? opts.taskIdOverride}' was not found.` }
 
-      // Apply optional task updates supplied with spawn.
-      if (typeof args.goal === "string" && args.goal.trim()) task.goal = args.goal
-      if (typeof args.doneBar === "string") task.doneBar = args.doneBar
-      if (typeof args.constraints === "string") task.constraints = args.constraints
-      if (typeof args.shipPr === "boolean") task.shipPr = args.shipPr
-      if (args.pr !== undefined) {
-        if (typeof args.pr === "number") task.pr = { ...(task.pr ?? {}), number: args.pr }
-        else if (typeof args.pr === "string" && /^\d+$/.test(args.pr)) task.pr = { ...(task.pr ?? {}), number: Number(args.pr) }
-        else if (args.pr && typeof args.pr === "object") task.pr = { ...(task.pr ?? {}), ...args.pr }
+      // Validate task state before mutating the task or touching the repository.
+      if (!opts.replacement) {
+        if (task.worker && workerIsActive(task.worker)) return { ok: false, error: `Task ${task.id} already has an active worker; steer it instead.` }
+        if (task.worker && (task.status === "In Progress" || task.status === "For Review")) {
+          return { ok: false, error: `Task ${task.id} already has a worker; steer it instead of spawning another.` }
+        }
+        if (task.status === "Done" || task.status === "Canceled") return { ok: false, error: `Task ${task.id} is ${task.status}.` }
       }
+
       const form = args.form === "shared" || args.form === "worktree" ? args.form : task.form
       if (form !== "shared" && form !== "worktree") return { ok: false, error: `Unsupported form '${form}'.` }
-      task.form = form
-      if (args.repo) task.repo = absPath(String(args.repo))
-      const repo = task.repo || state.workspace
-      task.repo = repo
+      const repo = args.repo ? absPath(String(args.repo)) : task.repo || state.workspace
       if (!samePath(repo, state.workspace) && !state.extraWorkspaces.some((p) => samePath(p, repo))) {
         return { ok: false, error: `Repository ${repo} is not part of this project. Add it with oc_lp_project action add_workspace first.` }
       }
       if (!(await isGitCheckout(repo))) return { ok: false, error: `${repo} is not a git checkout.` }
 
-      // Git identity and initial commit precondition.
+      const nextGoal = args.goal !== undefined ? textField(args.goal) : task.goal ?? task.title
+      const nextDoneBar = args.doneBar !== undefined ? textField(args.doneBar) : task.doneBar ?? ""
+      const nextConstraints = args.constraints !== undefined ? textField(args.constraints) : task.constraints ?? ""
+      const nextShipPr = typeof args.shipPr === "boolean" ? args.shipPr : Boolean(task.shipPr)
+      let nextPr: PrRef | null = task.pr ?? null
+      if (args.pr !== undefined) {
+        if (args.pr === null) nextPr = null
+        else {
+          const np = normalizePr(args.pr)
+          if (!np) return { ok: false, error: "pr must be a positive pull request number, URL, or object with number/url." }
+          nextPr = { ...(nextPr ?? {}), ...np }
+        }
+      }
+      let requestedModel: { providerID: string; id: string; variant?: string } | null = null
+      if (args.model !== undefined && args.model !== null && args.model !== "") {
+        requestedModel = this.parseModel(args.model)
+        if (!requestedModel) return { ok: false, error: "model must be 'provider/model' or a model reference object." }
+      }
+      const agent = String(args.agent || "oc-local-project-worker")
+
+      // Git identity and initial commit precondition. This may touch git config/exclude, so only run for a valid task.
       const idRes = await ensureGitIdentity(repo, slug, { gitName: args.gitName, gitEmail: args.gitEmail })
       if (!idRes.ok) {
         if (idRes.needsApproval) {
@@ -1298,18 +1568,9 @@ export class ProjectService {
         state.pendingInitialCommit = null
       }
 
-      if (!opts.replacement) {
-        if (task.worker && workerIsActive(task.worker)) return { ok: false, error: `Task ${task.id} already has an active worker; steer it instead.` }
-        if (task.worker && (task.status === "In Progress" || task.status === "For Review")) {
-          return { ok: false, error: `Task ${task.id} already has a worker; steer it instead of spawning another.` }
-        }
-        if (task.status === "Done" || task.status === "Canceled") return { ok: false, error: `Task ${task.id} is ${task.status}.` }
-      }
-
       const startInfo = await this.prepareWorktreeStart(repo, args.startPr !== undefined ? Number(args.startPr) : undefined, args.start)
       if (!startInfo.ok) return { ok: false, code: "start_failed", error: startInfo.message }
       const sharedBranch = await currentBranch(repo)
-
       let checkout = repo
       let branch: string | null = sharedBranch
       if (form === "worktree") {
@@ -1318,6 +1579,15 @@ export class ProjectService {
         checkout = prep.path!
         branch = prep.branch!
       }
+
+      // Apply requested task updates only after validation and repo preconditions succeed.
+      task.goal = nextGoal
+      task.doneBar = nextDoneBar
+      task.constraints = nextConstraints
+      task.shipPr = nextShipPr
+      task.pr = nextPr
+      task.form = form
+      task.repo = repo
       task.checkout = checkout
       task.branch = branch
       task.sharedBranch = sharedBranch
@@ -1325,50 +1595,76 @@ export class ProjectService {
 
       const doneFile = this.doneFilePath(state.workspace, task.id)
       await ensureDir(path.dirname(doneFile))
-
       const oldWorker = task.worker
       const prevToken = opts.token ?? oldWorker?.attempt ?? null
-      const token = opts.token ?? (await this.allocateToken(store, task.id, prevToken))
-      const archive = await this.archiveReport(store, task.id, oldWorker?.attempt ?? prevToken)
-      const snapshot = JSON.parse(JSON.stringify(state))
       const previousStatus = task.status
       const workerName = opts.workerName ?? this.nextWorkerName(state, task, args.workerName)
-      const agent = String(args.agent || "oc-local-project-worker")
-      const model = this.parseModel(args.model)
+      const snapshot = JSON.parse(JSON.stringify(state)) as ProjectState
 
-      // For the replacement path the caller has already marked the old worker to be interrupted, but keep this safe.
+      const archive = await this.archiveReport(store, task.id, oldWorker?.attempt ?? prevToken)
+      const token = opts.token ?? (await this.allocateToken(store, task.id, prevToken))
+
+      // Use an explicit model when given; otherwise the worker agent's configured model, then the coordinator session's model.
+      let effectiveModel = requestedModel
+      if (!effectiveModel) {
+        try {
+          const agentList: any = await this.ctx.agent?.list?.()
+          const list = Array.isArray(agentList) ? agentList : agentList?.data
+          const info = Array.isArray(list) ? list.find((a: any) => a && (a.id === agent || a.name === agent)) : null
+          if (info?.model) effectiveModel = info.model
+        } catch {}
+      }
+      if (!effectiveModel) {
+        try {
+          const callerInfo = await this.ctx.session.get({ sessionID: caller.sessionID })
+          if (callerInfo?.model) effectiveModel = callerInfo.model
+        } catch {}
+      }
+
       let child: any = null
       try {
         child = await this.ctx.session.create({
           location: { directory: repo },
           agent,
           title: workerName,
-          ...(model ? { model } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
         })
         if (!child?.id) throw new Error("session.create returned no session id")
       } catch (err: any) {
         await this.restoreReport(archive)
-        await this.writeProjectDocs(store, snapshot as ProjectState)
+        await this.writeProjectDocs(store, snapshot)
         return { ok: false, code: "spawn_failed", error: `could not create worker session: ${String(err?.message ?? err)}` }
       }
 
-      const kickoff = await buildKickoff({
-        templatesDir: this.templatesDir,
-        storeDir: store.dir,
-        state,
-        task,
-        workerName,
-        token,
-        checkout,
-        branch,
-        doneFile,
-        followUp: opts.followUp,
-      })
+      let kickoff: string
+      try {
+        kickoff = await buildKickoff({
+          templatesDir: this.templatesDir,
+          storeDir: store.dir,
+          state,
+          task,
+          workerName,
+          token,
+          checkout,
+          branch,
+          doneFile,
+          followUp: opts.followUp,
+        })
+      } catch (err: any) {
+        try {
+          await this.ctx.session.remove?.({ sessionID: child.id })
+        } catch {}
+        await this.restoreReport(archive)
+        await this.writeProjectDocs(store, snapshot)
+        return { ok: false, code: "spawn_failed", error: `could not build kickoff: ${String(err?.message ?? err)}` }
+      }
+
       const worker: WorkerRecord = {
         name: workerName,
         sessionID: child.id,
         ownerSessionID: caller.sessionID,
         agent,
+        model: effectiveModel ?? null,
         attempt: token,
         redirects: opts.replacement ? 0 : oldWorker?.redirects ?? 0,
         status: "starting",
@@ -1393,7 +1689,7 @@ export class ProjectService {
           await this.ctx.session.remove?.({ sessionID: child.id })
         } catch {}
         await this.restoreReport(archive)
-        await this.writeProjectDocs(store, snapshot as ProjectState)
+        await this.writeProjectDocs(store, snapshot)
         return { ok: false, code: "spawn_failed", error: `could not start worker: ${String(err?.message ?? err)}` }
       }
       worker.status = "running"
@@ -1410,7 +1706,6 @@ export class ProjectService {
         workerName,
         previousStatus,
         replaced: opts.replacement,
-        spawnWarnings: archive.moved ? undefined : undefined,
         gitIdentity: idRes.identity ?? null,
         secretsLeftUntracked: idRes.secrets ?? [],
       }
@@ -1435,8 +1730,9 @@ export class ProjectService {
     if (!message) return { ok: false, error: "message is required for a steer." }
     const forceReplace = Boolean(args.replace)
 
-    // First pass: validate and decide whether to steer or replace, then act.
     const decision = await this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before steering a worker." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before steering a worker." }
       const task = this.taskById(state, taskId)
       if (!task) return { ok: false, error: `Task '${taskId}' was not found.` }
       if (task.status === "Done" || task.status === "Canceled") {
@@ -1446,50 +1742,68 @@ export class ProjectService {
       if (task.awaitingOwner && kind !== "answer") {
         return { ok: false, error: `Task ${task.id} is waiting on the owner; answer it instead of steering.` }
       }
+      let modelOverride: { providerID: string; id: string; variant?: string } | null = null
+      if (args.model !== undefined && args.model !== null && args.model !== "") {
+        modelOverride = this.parseModel(args.model)
+        if (!modelOverride) return { ok: false, error: "model must be 'provider/model' or a model reference object." }
+      }
       const worker = task.worker
       const shouldReplace = forceReplace || (kind === "corrective" && worker.redirects >= 2)
       const prevToken = worker.attempt
       const token = await this.allocateToken(store, task.id, prevToken)
       const oldHandled = worker.handledLine ?? worker.pending?.line ?? null
-      const snapshot = JSON.parse(JSON.stringify(state))
-      const archive = { moved: false, from: this.reportPath(store, task.id), to: this.attemptReportPath(store, task.id, worker.attempt) }
+      const snapshot = JSON.parse(JSON.stringify(state)) as ProjectState
       const now = Date.now()
       const nextRedirects = kind === "corrective" ? (shouldReplace ? 0 : worker.redirects + 1) : shouldReplace ? 0 : worker.redirects
       const workerName = shouldReplace ? this.nextWorkerName(state, task, args.workerName) : worker.name
 
       if (shouldReplace) {
-        // Mark the old worker cancelled before interrupting so its idle hook does not notify.
+        // Archive the old report before interrupting the old worker, so an archive failure leaves both state and worker untouched.
+        let archived: { moved: boolean; from: string; to: string }
+        try {
+          archived = await this.archiveReport(store, task.id, prevToken)
+        } catch (err: any) {
+          return { ok: false, error: `replacement failed before interrupting the old worker: could not archive report: ${String(err?.message ?? err)}` }
+        }
         worker.expectedCancel = true
         worker.status = "cancelled"
         try {
           await this.ctx.session.interrupt({ sessionID: worker.sessionID })
         } catch {}
-        const archived = await this.archiveReport(store, task.id, prevToken)
-        archive.moved = archived.moved
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
+        const replacementModel = modelOverride ?? worker.model ?? null
         let child: any = null
         try {
           child = await this.ctx.session.create({
             location: { directory: task.repo },
             agent: worker.agent,
             title: workerName,
-            ...(args.model ? { model: this.parseModel(args.model) } : {}),
+            ...(replacementModel ? { model: replacementModel } : {}),
           })
           if (!child?.id) throw new Error("session.create returned no session id")
         } catch (err: any) {
-          if (archived.moved) await this.restoreReport(archived)
-          const snap = snapshot as ProjectState
+          await this.restoreReport(archived)
+          const snap = snapshot
           const oldSnap = snap.tasks.find((t) => t.id === task.id)?.worker
-          if (oldSnap) oldSnap.expectedCancel = true
+          if (oldSnap && (oldSnap.status === "running" || oldSnap.status === "starting")) {
+            oldSnap.status = "stopped"
+            oldSnap.expectedCancel = false
+            oldSnap.stoppedReason = "replacement interrupted the previous worker before the new worker started"
+          }
           await this.writeProjectDocs(store, snap)
-          return { ok: false, error: `replacement failed: ${String(err?.message ?? err)}` }
+          return {
+            ok: false,
+            error: `replacement failed: ${String(err?.message ?? err)}`,
+            oldWorkerStopped: Boolean(oldSnap && oldSnap.status === "stopped"),
+          }
         }
         const newWorker: WorkerRecord = {
           name: workerName,
           sessionID: child.id,
           ownerSessionID: caller.sessionID,
           agent: worker.agent,
+          model: replacementModel,
           attempt: token,
           redirects: 0,
           status: "starting",
@@ -1510,18 +1824,39 @@ export class ProjectService {
         task.archiveStopped = false
         task.stoppedByOwner = false
         task.updatedAt = now
-        const kickoff = await buildKickoff({
-          templatesDir: this.templatesDir,
-          storeDir: store.dir,
-          state,
-          task,
-          workerName,
-          token,
-          checkout,
-          branch: task.branch ?? null,
-          doneFile,
-          followUp: message,
-        })
+        let kickoff: string
+        try {
+          kickoff = await buildKickoff({
+            templatesDir: this.templatesDir,
+            storeDir: store.dir,
+            state,
+            task,
+            workerName,
+            token,
+            checkout,
+            branch: task.branch ?? null,
+            doneFile,
+            followUp: message,
+          })
+        } catch (err: any) {
+          try {
+            await this.ctx.session.remove?.({ sessionID: child.id })
+          } catch {}
+          await this.restoreReport(archived)
+          const snap = snapshot
+          const oldSnap = snap.tasks.find((t) => t.id === task.id)?.worker
+          if (oldSnap && (oldSnap.status === "running" || oldSnap.status === "starting")) {
+            oldSnap.status = "stopped"
+            oldSnap.expectedCancel = false
+            oldSnap.stoppedReason = "replacement interrupted the previous worker before the new worker started"
+          }
+          await this.writeProjectDocs(store, snap)
+          return {
+            ok: false,
+            error: `replacement failed while building the kickoff: ${String(err?.message ?? err)}`,
+            oldWorkerStopped: Boolean(oldSnap && oldSnap.status === "stopped"),
+          }
+        }
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} worker replaced by ${workerName}.`)
         try {
           await this.ctx.session.prompt({ sessionID: child.id, text: kickoff, delivery: "steer" })
@@ -1529,17 +1864,25 @@ export class ProjectService {
           try {
             await this.ctx.session.remove?.({ sessionID: child.id })
           } catch {}
-          if (archived.moved) await this.restoreReport(archived)
-          const snap = snapshot as ProjectState
+          await this.restoreReport(archived)
+          const snap = snapshot
           const oldSnap = snap.tasks.find((t) => t.id === task.id)?.worker
-          if (oldSnap) oldSnap.expectedCancel = true
+          if (oldSnap && (oldSnap.status === "running" || oldSnap.status === "starting")) {
+            oldSnap.status = "stopped"
+            oldSnap.expectedCancel = false
+            oldSnap.stoppedReason = "replacement interrupted the previous worker before the new worker started"
+          }
           await this.writeProjectDocs(store, snap)
-          return { ok: false, error: `replacement worker could not be started: ${String(err?.message ?? err)}` }
+          return {
+            ok: false,
+            error: `replacement worker could not be started: ${String(err?.message ?? err)}`,
+            oldWorkerStopped: Boolean(oldSnap && oldSnap.status === "stopped"),
+          }
         }
         newWorker.status = "running"
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} replacement ${workerName} running.`)
         // Supersede the old done file only after the replacement is accepted.
-        const oldWorkerRecord = (snapshot as ProjectState).tasks.find((t) => t.id === task.id)?.worker
+        const oldWorkerRecord = snapshot.tasks.find((t) => t.id === task.id)?.worker
         if (oldWorkerRecord) {
           const scratch = { ...oldWorkerRecord, doneFile } as WorkerRecord
           await this.supersedeDoneFile(scratch, oldHandled)
@@ -1559,67 +1902,81 @@ export class ProjectService {
           redirects: 0,
           kind,
           message,
+          model: replacementModel,
         }
       }
 
-      // Normal steer of the existing worker session.
+      // Normal steer of the existing worker session. Archive the old report first so an archive failure
+      // can be reported without having already delivered the prompt.
       const checkout = task.checkout || task.repo
       const doneFile = this.doneFilePath(state.workspace, task.id)
       const prompt = buildSteerPrompt({ task, workerName, token, checkout, doneFile, message })
+      let archived: { moved: boolean; from: string; to: string }
+      try {
+        archived = await this.archiveReport(store, task.id, prevToken)
+      } catch (err: any) {
+        return { ok: false, error: `steer failed before delivery: could not archive old report: ${String(err?.message ?? err)}` }
+      }
       try {
         await this.ctx.session.prompt({ sessionID: worker.sessionID, text: prompt, delivery: "steer" })
       } catch (err: any) {
+        await this.restoreReport(archived)
         if (kind !== "corrective") {
           // Unreachable worker on a resume/answer: fall back to a fresh worker.
           return { fallbackReplace: true, reason: String(err?.message ?? err) }
         }
         return { ok: false, error: `steer failed: ${String(err?.message ?? err)}` }
       }
-      // Accepted: archive report and supersede the old done line.
-      const archived = await this.archiveReport(store, task.id, prevToken)
-      archive.moved = archived.moved
-      const scratch = { ...worker } as WorkerRecord
-      const sup = await this.supersedeDoneFile(scratch, oldHandled)
-      worker.handledLine = scratch.handledLine
-      worker.supersededLine = scratch.supersededLine
-      worker.pending = null
-      worker.attempt = token
-      worker.redirects = nextRedirects
-      worker.status = "running"
-      worker.completedAt = undefined
-      worker.stoppedReason = undefined
-      worker.report = undefined
-      worker.expectedCancel = false
-      if (kind === "answer") {
-        task.awaitingOwner = false
-        task.ownerQuestion = null
-        state.decisions = state.decisions ?? []
-        state.decisions.push({ at: now, text: `${task.id}: ${message}` })
-      }
-      task.status = "In Progress"
-      task.archiveStopped = false
-      task.stoppedByOwner = false
-      task.updatedAt = now
-      await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} steered (attempt ${token}, redirects ${nextRedirects}).`)
-      return {
-        ok: true,
-        replaced: false,
-        taskId: task.id,
-        worker: taskWorkerSummary(task),
-        task: taskDisplay(task),
-        checkout: task.checkout ?? task.repo,
-        token,
-        redirects: nextRedirects,
-        kind,
-        message,
-        supersededDeleted: sup.deleted,
-        supersededLine: sup.line,
-        reportArchived: archive.moved,
+      try {
+        const scratch = { ...worker } as WorkerRecord
+        const sup = await this.supersedeDoneFile(scratch, oldHandled)
+        worker.handledLine = scratch.handledLine
+        worker.supersededLine = scratch.supersededLine
+        worker.pending = null
+        worker.attempt = token
+        worker.redirects = nextRedirects
+        worker.status = "running"
+        worker.completedAt = undefined
+        worker.stoppedReason = undefined
+        worker.report = undefined
+        worker.expectedCancel = false
+        if (kind === "answer") {
+          task.awaitingOwner = false
+          task.ownerQuestion = null
+          state.decisions = state.decisions ?? []
+          state.decisions.push({ at: now, text: `${task.id}: ${message}` })
+        }
+        task.status = "In Progress"
+        task.archiveStopped = false
+        task.stoppedByOwner = false
+        task.updatedAt = now
+        await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} steered (attempt ${token}, redirects ${nextRedirects}).`)
+        return {
+          ok: true,
+          replaced: false,
+          taskId: task.id,
+          worker: taskWorkerSummary(task),
+          task: taskDisplay(task),
+          checkout: task.checkout ?? task.repo,
+          token,
+          redirects: nextRedirects,
+          kind,
+          message,
+          supersededDeleted: sup.deleted,
+          supersededLine: sup.line,
+          reportArchived: archived.moved,
+        }
+      } catch (err: any) {
+        await this.restoreReport(archived).catch(() => {})
+        return {
+          ok: false,
+          delivered: true,
+          error: `the steer was delivered to the worker, but recording it failed: ${String(err?.message ?? err)}. Inspect the task and re-steer if needed.`,
+        }
       }
     })
 
     if (decision && (decision as any).fallbackReplace) {
-      // The worker session could not be reached; replace it with a fresh worker through the replacement path.
       return this.steerWorker(caller, slug, { ...args, replace: true })
     }
     return decision as ToolResult
@@ -1772,6 +2129,7 @@ export class ProjectService {
       if (watchIsEnded(w)) return { ok: false, error: `Watch '${id}' has already ended.` }
       const by = ["owner", "stop", "archive"].includes(String(args.by)) ? (String(args.by) as PauseReason) : "owner"
       w.paused = by
+      ;(w as any).retryAt = null
       await this.writeProjectDocs(store, state)
       return { ok: true, watch: w }
     })
@@ -1785,11 +2143,9 @@ export class ProjectService {
       if (watchIsEnded(w)) return { ok: false, error: `Watch '${id}' has already ended and cannot be resumed.` }
       if (w.paused === "archive" && state.archived) return { ok: false, error: "Unarchive the project before resuming this watch." }
       if (w.paused === "stop" && state.ownerStop) return { ok: false, error: "Continue the project before resuming this watch." }
-      if (w.paused === "archive" || w.paused === "stop") {
-        return { ok: false, error: `This watch was paused by ${w.paused === "archive" ? "archive" : "owner stop"}; resume the project first.` }
-      }
       const now = Date.now()
       w.paused = null
+      ;(w as any).retryAt = null
       if (isSubWatch(w)) {
         w.nextDueAt = nextSlotAfter(w.trigger, w.nextDueAt, now)
       } else if (isPrWatch(w)) {
@@ -1866,7 +2222,13 @@ export class ProjectService {
   }
 
   private async ghPrView(repo: string, number: number): Promise<{ ok: true; data: any } | { ok: false; error: string }> {
-    const r = await gh(repo, ["pr", "view", String(number), "--json", "state,baseRefName,headRefOid,author,url,number,headRefName"])
+    const r = await gh(repo, [
+      "pr",
+      "view",
+      String(number),
+      "--json",
+      "state,baseRefName,headRefOid,headRefName,isDraft,author,url,number",
+    ])
     if (!r.ok) return { ok: false, error: `gh pr view ${number} failed: ${(r.stderr || r.stdout || r.error || "").trim()}` }
     try {
       const data = JSON.parse(r.stdout.trim() || "{}")
@@ -1876,44 +2238,105 @@ export class ProjectService {
     }
   }
 
-  private async ghPrChecks(repo: string, number: number): Promise<{ ok: true; checks: any[] } | { ok: false; error: string }> {
-    const r = await gh(repo, ["pr", "checks", String(number), "--json", "bucket,state,name,workflow,link"])
-    const text = r.stdout.trim()
-    if (text.startsWith("[")) {
-      try {
-        const checks = JSON.parse(text)
-        return { ok: true, checks: Array.isArray(checks) ? checks : [] }
-      } catch (err: any) {
-        return { ok: false, error: `could not parse gh pr checks output: ${String(err?.message ?? err)}` }
+  private async ghPrChecks(repo: string, number: number): Promise<{ ok: true; checks: any[]; noChecksReported: boolean } | { ok: false; error: string }> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const r = await gh(repo, ["pr", "checks", String(number), "--json", "bucket,state,name,workflow,link"])
+      const text = r.stdout.trim()
+      const combined = `${r.stderr}\n${r.stdout}`
+      if (text.startsWith("[")) {
+        try {
+          const checks = JSON.parse(text)
+          return { ok: true, checks: Array.isArray(checks) ? checks : [], noChecksReported: false }
+        } catch (err: any) {
+          return { ok: false, error: `could not parse gh pr checks output: ${String(err?.message ?? err)}` }
+        }
       }
+      if (/no checks reported/i.test(combined)) {
+        if (attempt < 2) {
+          await sleep(1500)
+          continue
+        }
+        return { ok: true, checks: [], noChecksReported: true }
+      }
+      if (!r.ok) return { ok: false, error: `gh pr checks ${number} failed: ${combined.trim()}` }
+      return { ok: false, error: `gh pr checks ${number} returned non-JSON output: ${(text || combined).trim().slice(0, 300)}` }
     }
-    const combined = `${r.stderr}\n${r.stdout}`
-    if (/no checks reported/i.test(combined)) return { ok: true, checks: [] }
-    if (!r.ok) return { ok: false, error: `gh pr checks ${number} failed: ${combined.trim()}` }
-    return { ok: true, checks: [] }
+    return { ok: true, checks: [], noChecksReported: true }
   }
 
-  private async baseFailingJobs(repo: string, baseRef: string): Promise<{ ok: boolean; names: string[]; error?: string }> {
-    try {
-      const list = await gh(repo, ["run", "list", "--branch", baseRef, "--limit", "1", "--json", "databaseId,status,conclusion,headSha"])
-      if (!list.ok) return { ok: false, names: [], error: (list.stderr || list.stdout || list.error || "").trim() }
-      const runs = JSON.parse(list.stdout.trim() || "[]")
-      if (!Array.isArray(runs) || runs.length === 0) return { ok: true, names: [] }
-      const runId = runs[0]?.databaseId
-      if (!runId) return { ok: true, names: [] }
-      const view = await gh(repo, ["run", "view", String(runId), "--json", "jobs"])
-      if (!view.ok) return { ok: false, names: [], error: (view.stderr || view.stdout || view.error || "").trim() }
-      const data = JSON.parse(view.stdout.trim() || "{}")
-      const jobs: any[] = Array.isArray(data.jobs) ? data.jobs : []
-      const failedConclusions = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"])
-      const names = jobs
-        .filter((j) => failedConclusions.has(String(j.conclusion ?? "").toLowerCase()))
-        .map((j) => String(j.name ?? "").trim())
-        .filter(Boolean)
-      return { ok: true, names }
-    } catch (err: any) {
-      return { ok: false, names: [], error: String(err?.message ?? err) }
+  private async baseFailingJobs(
+    repo: string,
+    baseRef: string,
+    baseSha: string,
+    workflows: string[],
+  ): Promise<{ ok: boolean; keys: Set<string>; names: string[]; error?: string }> {
+    const keys = new Set<string>()
+    const names: string[] = []
+    let firstError: string | undefined
+    const uniqueWorkflows = [...new Set(workflows.map((w) => w.trim()).filter(Boolean))]
+    for (const workflow of uniqueWorkflows) {
+      try {
+        const list = await gh(repo, [
+          "run",
+          "list",
+          "--branch",
+          baseRef,
+          "--workflow",
+          workflow,
+          "--commit",
+          baseSha,
+          "--status",
+          "completed",
+          "--limit",
+          "10",
+          "--json",
+          "databaseId,status,conclusion,headSha,workflowName,createdAt",
+        ])
+        if (!list.ok) {
+          firstError = firstError ?? `gh run list for workflow '${workflow}' failed: ${(list.stderr || list.stdout || list.error || "").trim()}`
+          continue
+        }
+        let runs: any[]
+        try {
+          runs = JSON.parse(list.stdout.trim() || "[]")
+        } catch {
+          firstError = firstError ?? `gh run list for workflow '${workflow}' returned non-JSON output`
+          continue
+        }
+        if (!Array.isArray(runs)) continue
+        const run = runs.find(
+          (r) =>
+            String(r?.headSha ?? "").toLowerCase() === baseSha.toLowerCase() &&
+            String(r?.status ?? "").toLowerCase() === "completed" &&
+            String(r?.conclusion ?? "").toLowerCase() !== "cancelled",
+        )
+        if (!run?.databaseId) continue
+        const view = await gh(repo, ["run", "view", String(run.databaseId), "--json", "jobs"])
+        if (!view.ok) {
+          firstError = firstError ?? `gh run view ${run.databaseId} failed: ${(view.stderr || view.stdout || view.error || "").trim()}`
+          continue
+        }
+        let data: any
+        try {
+          data = JSON.parse(view.stdout.trim() || "{}")
+        } catch {
+          firstError = firstError ?? `gh run view ${run.databaseId} returned non-JSON output`
+          continue
+        }
+        const jobs: any[] = Array.isArray(data.jobs) ? data.jobs : []
+        const failedConclusions = new Set(["failure", "timed_out", "action_required", "startup_failure"])
+        for (const job of jobs) {
+          if (!failedConclusions.has(String(job?.conclusion ?? "").toLowerCase())) continue
+          const jobName = String(job?.name ?? "").trim()
+          if (!jobName) continue
+          keys.add(`${workflow.toLowerCase()}::${jobName.toLowerCase()}`)
+          names.push(jobName)
+        }
+      } catch (err: any) {
+        firstError = firstError ?? String(err?.message ?? err)
+      }
     }
+    return { ok: !firstError, keys, names: [...new Set(names)], ...(firstError ? { error: firstError } : {}) }
   }
 
   private async unresolvedThreads(
@@ -1921,15 +2344,15 @@ export class ProjectService {
     owner: string,
     name: string,
     number: number,
-  ): Promise<{ ok: true; author: string; unresolved: { id: string; replied: boolean; commentCount: number }[] } | { ok: false; error: string }> {
-    const query = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ author{login} reviewThreads(first:100,after:$cursor){ pageInfo{hasNextPage endCursor} nodes{ id isResolved comments(first:100){ pageInfo{hasNextPage endCursor} nodes{ author{login} } } } } } } }`
+  ): Promise<{ ok: true; author: string; unresolved: { id: string; replied: boolean; commentCount: number; token: string }[] } | { ok: false; error: string }> {
+    const query = `query($owner:String!,$name:String!,$number:Int!,$cursor:String){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ author{login} reviewThreads(first:100,after:$cursor){ pageInfo{hasNextPage endCursor} nodes{ id isResolved comments(first:100){ pageInfo{hasNextPage endCursor} nodes{ id author{login} } } } } } } }`
     const threads: any[] = []
     let author = ""
     let cursor: string | null = null
     let guard = 0
     while (guard++ < 100) {
-      const args = ["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`, "-F", `number=${number}`]
-      if (cursor) args.push("-F", `cursor=${cursor}`)
+      const args = ["api", "graphql", "-f", `query=${query}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`]
+      if (cursor) args.push("-f", `cursor=${cursor}`)
       const r = await run("gh", args, { cwd: repo, timeoutMs: 90000 })
       if (!r.ok) return { ok: false, error: `gh api graphql review threads failed: ${(r.stderr || r.stdout || r.error || "").trim()}` }
       let data: any
@@ -1950,20 +2373,21 @@ export class ProjectService {
       if (rt?.pageInfo?.hasNextPage && rt?.pageInfo?.endCursor) cursor = String(rt.pageInfo.endCursor)
       else break
     }
-    const unresolved: { id: string; replied: boolean; commentCount: number }[] = []
+    const unresolved: { id: string; replied: boolean; commentCount: number; token: string }[] = []
     const lowerAuthor = author.toLowerCase()
     for (const thread of threads) {
       if (!thread || thread.isResolved) continue
       const id = String(thread.id ?? "")
-      const comments = Array.isArray(thread.comments?.nodes) ? thread.comments.nodes.slice() : []
+      const comments: any[] = Array.isArray(thread.comments?.nodes) ? thread.comments.nodes.slice() : []
       let pageInfo = thread.comments?.pageInfo
       let cguard = 0
       while (pageInfo?.hasNextPage && pageInfo?.endCursor && cguard++ < 100) {
-        const tq = `query($threadId:ID!,$cursor:String){ node(id:$threadId){ ... on PullRequestReviewThread { comments(first:100,after:$cursor){ pageInfo{hasNextPage endCursor} nodes{ author{login} } } } } }`
-        const r = await run("gh", ["api", "graphql", "-f", `query=${tq}`, "-F", `threadId=${id}`, "-F", `cursor=${String(pageInfo.endCursor)}`], {
-          cwd: repo,
-          timeoutMs: 90000,
-        })
+        const tq = `query($threadId:ID!,$cursor:String){ node(id:$threadId){ ... on PullRequestReviewThread { comments(first:100,after:$cursor){ pageInfo{hasNextPage endCursor} nodes{ id author{login} } } } } }`
+        const r = await run(
+          "gh",
+          ["api", "graphql", "-f", `query=${tq}`, "-f", `threadId=${id}`, "-f", `cursor=${String(pageInfo.endCursor)}`],
+          { cwd: repo, timeoutMs: 90000 },
+        )
         if (!r.ok) return { ok: false, error: `gh api graphql thread comments failed: ${(r.stderr || r.stdout || r.error || "").trim()}` }
         let d: any
         try {
@@ -1976,32 +2400,52 @@ export class ProjectService {
         for (const c of cc?.nodes ?? []) if (c) comments.push(c)
         pageInfo = cc?.pageInfo
       }
-      const repliers = comments
-        .slice(1)
-        .map((c: any) => String(c?.author?.login ?? "").toLowerCase())
-        .filter(Boolean)
-      const replied = lowerAuthor ? repliers.includes(lowerAuthor) : false
-      unresolved.push({ id, replied, commentCount: comments.length })
+      let lastAuthorIndex = -1
+      let lastNonAuthorIndex = -1
+      for (let i = 0; i < comments.length; i++) {
+        const login = String(comments[i]?.author?.login ?? "").toLowerCase()
+        if (lowerAuthor && login === lowerAuthor) lastAuthorIndex = i
+        else lastNonAuthorIndex = i
+      }
+      const replied = Boolean(lowerAuthor) && lastAuthorIndex > lastNonAuthorIndex
+      const lastCommentId = String(comments[comments.length - 1]?.id ?? "0")
+      unresolved.push({
+        id,
+        replied,
+        commentCount: comments.length,
+        token: `thread:${id}:${lastCommentId || "0"}`,
+      })
     }
     return { ok: true, author, unresolved }
   }
 
-  private ciSummary(checks: any[]): { passing: string[]; failing: string[]; pending: string[]; skipping: string[]; all: any[] } {
+  private ciSummary(checks: any[]): {
+    passing: string[]
+    failing: string[]
+    pending: string[]
+    skipping: string[]
+    failingItems: { name: string; workflow: string }[]
+    all: any[]
+  } {
     const passing: string[] = []
     const failing: string[] = []
     const pending: string[] = []
     const skipping: string[] = []
+    const failingItems: { name: string; workflow: string }[] = []
     for (const c of checks) {
       const name = String(c?.name ?? c?.workflow ?? "check").trim() || "check"
+      const workflow = String(c?.workflow ?? "").trim()
       const bucket = String(c?.bucket ?? "").toLowerCase()
       const state = String(c?.state ?? "").toUpperCase()
-      if (bucket === "fail" || bucket === "cancel" || ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(state)) failing.push(name)
-      else if (bucket === "pending" || ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "WAITING", "REQUESTED"].includes(state)) pending.push(name)
+      if (bucket === "fail" || bucket === "cancel" || ["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"].includes(state)) {
+        failing.push(name)
+        failingItems.push({ name, workflow })
+      } else if (bucket === "pending" || ["PENDING", "IN_PROGRESS", "QUEUED", "EXPECTED", "WAITING", "REQUESTED"].includes(state)) pending.push(name)
       else if (bucket === "skipping" || state === "SKIPPED" || state === "NEUTRAL") skipping.push(name)
       else passing.push(name)
     }
     const uniq = (a: string[]) => [...new Set(a)]
-    return { passing: uniq(passing), failing: uniq(failing), pending: uniq(pending), skipping: uniq(skipping), all: checks }
+    return { passing: uniq(passing), failing: uniq(failing), pending: uniq(pending), skipping: uniq(skipping), failingItems, all: checks }
   }
 
   private async removePrWatchesForTaskLocked(state: ProjectState, taskId: string): Promise<string[]> {
@@ -2045,6 +2489,7 @@ export class ProjectService {
     const prState = String(view.data.state ?? "").toUpperCase()
     const baseRef = String(view.data.baseRefName ?? "")
     const viewHead = String(view.data.headRefOid ?? "")
+    const isDraft = Boolean(view.data.isDraft)
     if (prState !== "OPEN") {
       const removed = await this.withProject(slug, async (state, store) => {
         const r = await this.removePrWatchesForTaskLocked(state, task0.id)
@@ -2061,6 +2506,19 @@ export class ProjectService {
         message: `PR #${prNum} is ${prState}. No checks or steers were run; keep-ready watches were removed.`,
       }
     }
+    if (isDraft) {
+      return {
+        ok: true,
+        ready: false,
+        action: "draft",
+        draft: true,
+        prState,
+        pr: prNum,
+        taskId: task0.id,
+        head: viewHead,
+        message: `PR #${prNum} is still a draft. No checks or steers were run.`,
+      }
+    }
     if (!baseRef || !viewHead) return { ok: false, error: "gh pr view did not report the base branch and head commit." }
     const baseFetch = await fetchRef(repo, baseRef)
     if (!baseFetch.ok) return { ok: false, error: `git fetch origin ${baseRef} failed: ${(baseFetch.stderr || baseFetch.stdout || baseFetch.error || "").trim()}` }
@@ -2075,9 +2533,20 @@ export class ProjectService {
     const mergeTree = await git(repo, ["merge-tree", "--write-tree", base, head], { timeoutMs: 120000 })
     const mergeOutput = `${mergeTree.stdout}\n${mergeTree.stderr}`
     let conflict = false
-    if (mergeTree.ok) conflict = false
-    else if (mergeTree.code === 1 || /conflict/i.test(mergeOutput)) conflict = true
-    else return { ok: false, error: `git merge-tree failed: ${mergeOutput.trim() || mergeTree.error || ""}` }
+    if (mergeTree.ok) {
+      conflict = false
+    } else if (mergeTree.exitCode === 1 && !mergeTree.timedOut && !mergeTree.errorCode && !mergeTree.signal) {
+      conflict = true
+    } else {
+      const reason = mergeTree.timedOut
+        ? "timed out"
+        : mergeTree.errorCode
+          ? `failed to run (${mergeTree.errorCode})`
+          : mergeTree.signal
+            ? `terminated by signal ${mergeTree.signal}`
+            : `exit ${mergeTree.exitCode ?? mergeTree.code}`
+      return { ok: false, error: `git merge-tree ${reason}: ${mergeOutput.trim() || mergeTree.error || ""}` }
+    }
 
     if (conflict) {
       const prep = await this.withProject(slug, async (state, store) => {
@@ -2143,37 +2612,41 @@ export class ProjectService {
     const checksRes = await this.ghPrChecks(repo, prNum)
     if (!checksRes.ok) return { ok: false, error: checksRes.error }
     const ci = this.ciSummary(checksRes.checks)
-    const baseRes = await this.baseFailingJobs(repo, baseRef)
-    const baseSet = new Set(baseRes.names.map((n) => n.toLowerCase()))
-    const prOnlyFailing = ci.failing.filter((n) => !baseSet.has(n.toLowerCase()))
-    const baseFailing = ci.failing.filter((n) => baseSet.has(n.toLowerCase()))
+    const failingWorkflows = [...new Set(ci.failingItems.map((i) => i.workflow).filter(Boolean))]
+    const baseRes =
+      failingWorkflows.length > 0
+        ? await this.baseFailingJobs(repo, baseRef, base, failingWorkflows)
+        : { ok: true, keys: new Set<string>(), names: [] as string[] }
+    const baseKeys = baseRes.keys
+    const itemKey = (i: { name: string; workflow: string }) => `${i.workflow.toLowerCase()}::${i.name.toLowerCase()}`
+    const prOnlyFailing = [...new Set(ci.failingItems.filter((i) => !baseKeys.has(itemKey(i))).map((i) => i.name))]
+    const baseFailing = [...new Set(ci.failingItems.filter((i) => baseKeys.has(itemKey(i))).map((i) => i.name))]
+    const noChecksReported = checksRes.noChecksReported
 
     const ownerName = await repoNameWithOwner(repo)
-    let author = ""
-    if (ownerName) {
-      const [owner, name] = ownerName.split("/")
-      const threadsRes = await this.unresolvedThreads(repo, owner, name, prNum)
-      if (!threadsRes.ok) return { ok: false, error: threadsRes.error, head, base, ci: { ...ci, baseFailing, prOnlyFailing } }
-      author = threadsRes.author || String(view.data.author?.login ?? "")
-      const unresolvedNoReply = threadsRes.unresolved.filter((t) => !t.replied).map((t) => t.id)
-      return this.finishPrSync(caller, slug, task0.id, prNum, repo, prState, baseRef, head, base, ci, baseFailing, prOnlyFailing, ThreadsMeta(threadsRes.unresolved, unresolvedNoReply), ownerName, { baseWarning: baseRes.ok ? undefined : baseRes.error })
-    }
-    // Without a GitHub owner/name we cannot check review threads; do not claim the PR is ready.
-    return {
-      ok: false,
-      error: "could not determine the repository owner and name with gh repo view; review threads were not checked",
-      head,
-      base,
-      ci: { ...ci, baseFailing, prOnlyFailing },
-    }
-
-    function ThreadsMeta(unresolved: { id: string; replied: boolean; commentCount: number }[], unresolvedNoReply: string[]) {
+    if (!ownerName) {
       return {
-        unresolved,
-        unresolvedNoReply,
-        unresolvedWithReply: unresolved.filter((t) => t.replied).map((t) => t.id),
+        ok: false,
+        error: "could not determine the repository owner and name with gh repo view; review threads were not checked",
+        head,
+        base,
+        ci: { ...ci, baseFailing, prOnlyFailing },
       }
     }
+    const [owner, name] = ownerName.split("/")
+    const threadsRes = await this.unresolvedThreads(repo, owner, name, prNum)
+    if (!threadsRes.ok) return { ok: false, error: threadsRes.error, head, base, ci: { ...ci, baseFailing, prOnlyFailing } }
+    const threads = {
+      unresolved: threadsRes.unresolved,
+      unresolvedNoReply: threadsRes.unresolved.filter((t) => !t.replied).map((t) => t.token),
+      unresolvedWithReply: threadsRes.unresolved.filter((t) => t.replied).map((t) => t.id),
+    }
+    return this.finishPrSync(caller, slug, task0.id, prNum, repo, prState, baseRef, head, base, ci, baseFailing, prOnlyFailing, threads, ownerName, {
+      baseWarning: baseRes.ok ? undefined : baseRes.error,
+      noChecksReported,
+      allowNoChecks: Boolean(args.allowNoChecks),
+      workerName: args.workerName,
+    })
   }
 
   private async finishPrSync(
@@ -2186,16 +2659,17 @@ export class ProjectService {
     baseRef: string,
     head: string,
     base: string,
-    ci: { passing: string[]; failing: string[]; pending: string[]; skipping: string[]; all: any[] },
+    ci: { passing: string[]; failing: string[]; pending: string[]; skipping: string[]; failingItems: { name: string; workflow: string }[]; all: any[] },
     baseFailing: string[],
     prOnlyFailing: string[],
-    threads: { unresolved: { id: string; replied: boolean; commentCount: number }[]; unresolvedNoReply: string[]; unresolvedWithReply: string[] },
+    threads: { unresolved: { id: string; replied: boolean; commentCount: number; token: string }[]; unresolvedNoReply: string[]; unresolvedWithReply: string[] },
     ownerName: string,
-    extra: { baseWarning?: string } = {},
+    extra: { baseWarning?: string; noChecksReported?: boolean; allowNoChecks?: boolean; workerName?: string } = {},
   ): Promise<ToolResult> {
     const ciTokens = prOnlyFailing.map((n) => `ci:${n}`)
-    const threadTokens = threads.unresolvedNoReply.map((id) => `thread:${id}`)
+    const threadTokens = threads.unresolvedNoReply
     const tokens = [...new Set([...ciTokens, ...threadTokens])]
+    const noChecksReported = Boolean(extra.noChecksReported)
     const baseInfo = {
       prState,
       head,
@@ -2204,7 +2678,15 @@ export class ProjectService {
       repo,
       pr: prNum,
       mergeClean: true,
-      ci: { passing: ci.passing, failing: ci.failing, baseFailing, prOnlyFailing, pending: ci.pending, skipping: ci.skipping },
+      noChecksReported,
+      ci: {
+        passing: ci.passing,
+        failing: ci.failing,
+        baseFailing,
+        prOnlyFailing,
+        pending: ci.pending,
+        skipping: ci.skipping,
+      },
       threads,
       ...(extra.baseWarning ? { warnings: [`base branch check comparison failed: ${extra.baseWarning}`] } : {}),
     }
@@ -2233,6 +2715,13 @@ export class ProjectService {
         const next = redirects + 1
         return { mode: "steer_repeat", seen, redirects, tokens, next, replace: next >= 2 }
       }
+      if (noChecksReported && !extra.allowNoChecks) {
+        t.conflictHead = null
+        t.conflictRedirects = 0
+        t.updatedAt = Date.now()
+        await this.writeProjectDocs(store, state)
+        return { mode: "no_checks" }
+      }
       const ready = ci.pending.length === 0 && prOnlyFailing.length === 0 && threads.unresolvedNoReply.length === 0
       t.conflictHead = null
       t.conflictRedirects = 0
@@ -2251,6 +2740,16 @@ export class ProjectService {
     if ((phase as any).error) return { ok: false, error: (phase as any).error }
     if ((phase as any).waitingOwner) return { ok: true, ...baseInfo, ready: false, action: "waiting_on_owner", message: "The task is waiting on the owner; no steer was sent." }
     if ((phase as any).needsFinish) return { ok: false, code: "needs_finish", error: (phase as any).error, ...baseInfo }
+    if ((phase as any).mode === "no_checks") {
+      return {
+        ok: true,
+        ...baseInfo,
+        ready: false,
+        action: "no_checks",
+        message:
+          "GitHub reported no checks for this head yet. Wait for CI to register, or pass allowNoChecks: true only when the repository has no CI configured.",
+      }
+    }
     if ((phase as any).mode === "ready") return { ok: true, ...baseInfo, ready: true, action: "ready", ownerName }
     if ((phase as any).mode === "pending") {
       return {
@@ -2269,11 +2768,11 @@ export class ProjectService {
     const replace = Boolean((phase as any).replace)
     const pieces: string[] = []
     if (prOnlyFailing.length > 0) pieces.push(`Failing pull-request checks: ${prOnlyFailing.join(", ")}.`)
-    if (threads.unresolvedNoReply.length > 0) pieces.push(`Unresolved review threads without a reply from the PR author: ${threads.unresolvedNoReply.join(", ")}.`)
+    if (threads.unresolvedNoReply.length > 0) pieces.push(`Unresolved review threads without a reply from the PR author since the last non-author comment: ${threads.unresolvedNoReply.join(", ")}.`)
     const message =
       `The pull request checks are not ready. ${pieces.join(" ")} Fix the failures, push the update, and reply on the unresolved review threads as the PR author where appropriate.` +
       (replace ? " This replaces the previous worker; continue on the same branch and finish the fix." : "")
-    const steerRes = await this.steerWorker(caller, slug, { slug, taskId, kind: "corrective", message, replace, workerName: (caller as any).workerName })
+    const steerRes = await this.steerWorker(caller, slug, { slug, taskId, kind: "corrective", message, replace, workerName: extra.workerName })
     if (!steerRes.ok) return { ok: false, error: steerRes.error ?? "steer failed", ...baseInfo, tokens, steer: steerRes }
     const newRedirects = replace ? 0 : mode === "steer_repeat" ? (phase as any).next : (phase as any).redirects
     const updated = await this.withProject(slug, async (state, store) => {
@@ -2306,12 +2805,37 @@ export class ProjectService {
     const sync = await this.syncPr(caller, slug, args)
     if (!sync.ok) return { ok: false, merged: false, error: sync.error ?? "PR sync failed", sync }
     if (!sync.ready) return { ok: false, merged: false, error: sync.message ?? "The pull request is not ready to merge.", sync }
+    const pre = await this.withProject(slug, async (state) => {
+      if (state.archived) return { error: "The project is archived." }
+      if (state.ownerStop) return { error: "The project is stopped. Continue it before merging." }
+      const task = this.taskById(state, String(args.taskId ?? ""))
+      if (!task) return { error: `Task '${args.taskId}' was not found.` }
+      if (task.status !== "For Review") {
+        return { error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
+      }
+      return { ok: true }
+    })
+    if ((pre as any).error) return { ok: false, merged: false, error: (pre as any).error, sync }
     const repo = sync.repo as string
     const prNum = sync.pr as number
     const method = ["merge", "squash", "rebase"].includes(String(args.method)) ? String(args.method) : "merge"
     const nameWithOwner = await repoNameWithOwner(repo)
     if (!nameWithOwner) return { ok: false, merged: false, error: "could not determine the repository owner and name for gh pr merge", sync }
-    const res = await gh(repo, ["pr", "merge", String(prNum), "--repo", nameWithOwner, `--${method}`], { timeoutMs: 120000 })
+    const liveView = await this.ghPrView(repo, prNum)
+    if (!liveView.ok) return { ok: false, merged: false, error: liveView.error, sync }
+    if (String(liveView.data.state ?? "").toUpperCase() !== "OPEN") {
+      return { ok: false, merged: false, error: `PR #${prNum} is no longer open.`, sync }
+    }
+    if (Boolean(liveView.data.isDraft)) return { ok: false, merged: false, error: `PR #${prNum} is a draft.`, sync }
+    const liveHead = String(liveView.data.headRefOid ?? "")
+    if (liveHead !== sync.head) {
+      return { ok: false, merged: false, error: `PR #${prNum} head moved from ${sync.head} to ${liveHead}; run sync again before merging.`, sync }
+    }
+    const res = await gh(
+      repo,
+      ["pr", "merge", String(prNum), "--repo", nameWithOwner, `--${method}`, "--match-head-commit", String(sync.head)],
+      { timeoutMs: 120000 },
+    )
     if (!res.ok) {
       return { ok: false, merged: false, error: `gh pr merge failed: ${(res.stderr || res.stdout || res.error || "").trim()}`, sync }
     }
@@ -2374,10 +2898,10 @@ export class ProjectService {
   private async cleanupProject(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const forceWorktrees = Boolean(args.forceWorktrees)
     const confirmBranches = Boolean(args.confirmBranches)
-    const agreedStale = new Set<string>((Array.isArray(args.staleDirs) ? args.staleDirs : []).map((p: string) => absPath(p)))
-    const explicitRemoveWorkspaces = new Set<string>(
-      (Array.isArray(args.removeWorkspaces) ? args.removeWorkspaces : args.removeWorkspace ? [args.removeWorkspace] : []).map((p: string) => absPath(p)),
-    )
+    const agreedStale: string[] = (Array.isArray(args.staleDirs) ? args.staleDirs : []).map((p: string) => absPath(p))
+    const explicitRemoveWorkspaces: string[] = (
+      Array.isArray(args.removeWorkspaces) ? args.removeWorkspaces : args.removeWorkspace ? [args.removeWorkspace] : []
+    ).map((p: string) => absPath(p))
     const summary: any = {
       ok: true,
       removedWorktrees: [],
@@ -2655,7 +3179,7 @@ export class ProjectService {
               summary.staleDirs.push({ repo, path: full, removed: false, reason: "used by an active task" })
               continue
             }
-            if (agreedStale.has(full)) {
+            if (pathInList(agreedStale, full)) {
               await fsp.rm(full, { recursive: true, force: true }).catch(() => {})
               if (await exists(full)) {
                 summary.staleDirs.push({ repo, path: full, removed: false, reason: "could not remove directory" })
@@ -2679,7 +3203,7 @@ export class ProjectService {
           const content = await readText(bindingPath(extraPath))
           namesStore = content !== null && bindingNamesStore(content, store.dir, slug)
         }
-        const explicitlyRemoved = explicitRemoveWorkspaces.has(extraPath)
+        const explicitlyRemoved = pathInList(explicitRemoveWorkspaces, extraPath)
         const shouldRemove = !existsDir || !namesStore || explicitlyRemoved
         if (!shouldRemove) continue
         const active = activeTasks.find((t) => taskUsesRepo(t, extraPath))
@@ -2775,6 +3299,7 @@ export class ProjectService {
           worker.stoppedReason = doneLine
           task.awaitingOwner = false
           task.ownerQuestion = null
+          if (/^stopped:.*\bowner stop\b/i.test(doneLine)) task.stoppedByOwner = true
           reason = doneLine
         } else {
           worker.status = "finished"
@@ -2808,7 +3333,9 @@ export class ProjectService {
           `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
           `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
           `Report:\n${truncate(worker.report || "(no report text)", 2500)}\n\n` +
-          `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.`
+          (task.stoppedByOwner
+            ? `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }), then call oc_lp_project action "stop" so the project is paused cleanly, tell the owner it is stopped, and send no steer until the owner says continue.`
+            : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.`)
       }
       const sent = await this.notifyCoordinator(state, task, text, description)
       if (!sent.ok) {
@@ -2839,12 +3366,18 @@ export class ProjectService {
           if (!w.active) continue
           const t = this.taskById(state, w.taskId)
           if (!t || t.status === "Done" || t.status === "Canceled") continue
-          out.push({ slug, id: w.id, kind: w.kind, dueAt: w.nextDueAt })
+          const due = w.retryAt ?? w.nextDueAt
+          if (due !== null && due !== undefined) out.push({ slug, id: w.id, kind: w.kind, dueAt: due })
         } else if (isSubWatch(w)) {
-          if (w.nextDueAt === null) continue
-          out.push({ slug, id: w.id, kind: w.kind, dueAt: w.nextDueAt })
+          let due: number | null = w.retryAt ?? null
+          if (due === null) {
+            due = w.nextDueAt
+            if (w.expiresAt !== undefined && w.expiresAt !== null && (due === null || w.expiresAt < due)) due = w.expiresAt
+          }
+          if (due !== null) out.push({ slug, id: w.id, kind: w.kind, dueAt: due })
         } else if (isReportWatch(w)) {
-          out.push({ slug, id: w.id, kind: w.kind, dueAt: w.at })
+          const due = w.retryAt ?? w.at
+          if (due !== null && due !== undefined) out.push({ slug, id: w.id, kind: w.kind, dueAt: due })
         }
       }
     }
@@ -2852,72 +3385,117 @@ export class ProjectService {
   }
 
   async fireTimer(slug: string, watchId: string, dueAt: number): Promise<ToolResult> {
+    const RETRY_DELAY_MS = 60000
     const result = await this.withProject(slug, async (state, store) => {
       if (state.archived || state.ownerStop) return { ok: true, skipped: state.archived ? "archived" : "owner stop" }
       const watch = state.watches.find((w) => w.id === watchId)
       if (!watch) return { ok: true, skipped: "watch missing" }
       if (watchIsEnded(watch) || watchIsPaused(watch)) return { ok: true, skipped: "not armed" }
       const now = Date.now()
-      let text = ""
-      let description = "oc-local-project watch"
+
       if (isPrWatch(watch)) {
-        if (!watch.active || watch.nextDueAt !== dueAt) return { ok: true, skipped: "stale timer" }
+        if (!watch.active) return { ok: true, skipped: "not armed" }
+        const expected = watch.retryAt ?? watch.nextDueAt
+        if (expected !== dueAt) return { ok: true, skipped: "stale timer" }
         const task = this.taskById(state, watch.taskId)
         if (!task || task.status === "Done" || task.status === "Canceled") {
           watch.active = false
-          ;(watch as any).ended = true
+          watch.ended = true
+          watch.retryAt = null
           await this.writeProjectDocs(store, state)
           return { ok: true, skipped: "task closed" }
         }
-        watch.nextDueAt = now + watch.intervalMs
-        watch.lastTickAt = now
         if (task.awaitingOwner) {
+          watch.retryAt = null
+          watch.nextDueAt = now + watch.intervalMs
+          watch.lastTickAt = now
           await this.writeProjectDocs(store, state)
           return { ok: true, skipped: "task waiting on owner", nextDueAt: watch.nextDueAt }
         }
+        const text = `oc-local-project wake: PR keep-ready watch is due for task ${task.id} (PR #${watch.pr}). Call oc_lp_project({ "action": "attach", "slug": "${slug}", "wake": true }) then oc_lp_pr({ "action": "sync", "slug": "${slug}", "taskId": "${task.id}", "pr": ${watch.pr} }) and follow the skill.`
+        const sent = await this.notifyCoordinator(state, task, text, "oc-local-project watch")
+        if (!sent.ok) {
+          watch.lastError = sent.error
+          watch.retryAt = now + RETRY_DELAY_MS
+          await this.writeProjectDocs(store, state)
+          return { ok: true, fired: false, deliveryFailed: true, kind: watch.kind, watchId: watch.id, error: sent.error, retryAt: watch.retryAt }
+        }
+        watch.lastError = null
+        watch.retryAt = null
+        watch.nextDueAt = now + watch.intervalMs
+        watch.lastTickAt = now
         await this.writeProjectDocs(store, state)
-        text = `oc-local-project wake: PR keep-ready watch is due for task ${task.id} (PR #${watch.pr}). Call oc_lp_project({ "action": "attach", "slug": "${slug}", "wake": true }) then oc_lp_pr({ "action": "sync", "slug": "${slug}", "taskId": "${task.id}", "pr": ${watch.pr} }) and follow the skill.`
-        description = "oc-local-project watch"
-      } else if (isSubWatch(watch)) {
-        if (watch.nextDueAt !== dueAt) return { ok: true, skipped: "stale timer" }
-        if (watch.expiresAt && now >= watch.expiresAt) {
+        return { ok: true, fired: true, kind: watch.kind, watchId: watch.id, notified: true }
+      }
+
+      if (isSubWatch(watch)) {
+        const expiry = watch.expiresAt ?? null
+        const normalDue = expiry !== null && (watch.nextDueAt === null || expiry < watch.nextDueAt) ? expiry : watch.nextDueAt
+        const expected = watch.retryAt ?? normalDue
+        if (expected !== dueAt) return { ok: true, skipped: "stale timer" }
+        const expired = expiry !== null && (now >= expiry || dueAt >= expiry)
+        let text: string
+        let description: string
+        let transition: "expired" | "at" | "recurring"
+        if (expired) {
+          text = `oc-local-project wake: subscription "${watch.name}" expired and ended. Tell the owner it ended; no workflow runs.`
+          description = "oc-local-project subscription ended"
+          transition = "expired"
+        } else if (watch.trigger.type === "at") {
+          text = `oc-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
+          description = `oc-local-project subscription: ${watch.name}`
+          transition = "at"
+        } else {
+          text = `oc-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
+          description = `oc-local-project subscription: ${watch.name}`
+          transition = "recurring"
+        }
+        const sent = await this.notifyCoordinator(state, null, text, description, watch.ownerSessionID ?? null)
+        if (!sent.ok) {
+          watch.lastError = sent.error
+          watch.retryAt = now + RETRY_DELAY_MS
+          await this.writeProjectDocs(store, state)
+          return { ok: true, fired: false, deliveryFailed: true, kind: watch.kind, watchId: watch.id, error: sent.error, retryAt: watch.retryAt }
+        }
+        watch.lastError = null
+        watch.retryAt = null
+        if (transition === "expired") {
           watch.ended = true
           watch.nextDueAt = null
-          await this.writeProjectDocs(store, state)
-          text = `oc-local-project wake: subscription ${watch.name} expired before its next tick. Tell the owner it ended; no workflow runs.`
-          description = "oc-local-project subscription ended"
-        } else if (watch.trigger.type === "at") {
+        } else if (transition === "at") {
           watch.ended = true
           watch.nextDueAt = null
           watch.lastFiredAt = now
-          await this.writeProjectDocs(store, state)
-          text = watch.prompt
-          description = `oc-local-project subscription: ${watch.name}`
         } else {
           watch.nextDueAt = nextDueFromTrigger(watch.trigger, watch.nextDueAt, now)
           watch.lastFiredAt = now
-          await this.writeProjectDocs(store, state)
-          text = watch.prompt
-          description = `oc-local-project subscription: ${watch.name}`
         }
-      } else if (isReportWatch(watch)) {
-        if (watch.at !== dueAt) return { ok: true, skipped: "stale timer" }
+        await this.writeProjectDocs(store, state)
+        return { ok: true, fired: true, kind: watch.kind, watchId: watch.id, notified: true, transition }
+      }
+
+      if (isReportWatch(watch)) {
+        const expected = watch.retryAt ?? watch.at
+        if (expected !== dueAt) return { ok: true, skipped: "stale timer" }
+        const text = `oc-local-project wake: the overnight report time is due. Give the owner the report, then call oc_lp_watch({ "action": "clear_report", "slug": "${slug}" }).`
+        const sent = await this.notifyCoordinator(state, null, text, "oc-local-project report")
+        if (!sent.ok) {
+          watch.lastError = sent.error
+          watch.retryAt = now + RETRY_DELAY_MS
+          await this.writeProjectDocs(store, state)
+          return { ok: true, fired: false, deliveryFailed: true, kind: watch.kind, watchId: watch.id, error: sent.error, retryAt: watch.retryAt }
+        }
+        watch.lastError = null
+        watch.retryAt = null
         watch.ended = true
         state.overnight = state.overnight ?? { inEffect: true, planFile: null, reportDue: false }
         state.overnight.inEffect = true
         state.overnight.reportDue = true
         await this.writeProjectDocs(store, state)
-        text = `oc-local-project wake: the overnight report time is due. Give the owner the report, then call oc_lp_watch({ "action": "clear_report", "slug": "${slug}" }).`
-        description = "oc-local-project report"
-      } else {
-        return { ok: true, skipped: "unsupported watch" }
+        return { ok: true, fired: true, kind: watch.kind, watchId: watch.id, notified: true }
       }
-      const sent = await this.notifyCoordinator(state, null, text, description)
-      if (!sent.ok) {
-        ;(watch as any).lastError = sent.error
-        await this.writeProjectDocs(store, state)
-      }
-      return { ok: true, fired: true, kind: (watch as any).kind, watchId: watch.id, notified: sent.ok, notifyError: sent.error }
+
+      return { ok: true, skipped: "unsupported watch" }
     })
     return result
   }

@@ -12,6 +12,9 @@ permissions:
     resource: "~/.local/share/opencode/local-projects/**"
     effect: allow
   - action: edit
+    resource: "**/opencode/local-projects/**"
+    effect: allow
+  - action: edit
     resource: ".opencode/oc-local-project.md"
     effect: allow
   - action: edit

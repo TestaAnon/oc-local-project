@@ -6,6 +6,10 @@ import { absPath, ensureDir, exists, isDirectory, readText, samePath, toPosix } 
 export interface CmdResult {
   ok: boolean
   code: number
+  exitCode?: number | null
+  errorCode?: string
+  timedOut?: boolean
+  signal?: string | null
   stdout: string
   stderr: string
   error?: string
@@ -26,9 +30,17 @@ export function run(cmd: string, args: string[], options: { cwd?: string; timeou
           env: { ...process.env, ...(options.env ?? {}) },
         },
         (error: any, stdout: any, stderr: any) => {
+          const numericExit = error && typeof error.code === "number" ? error.code : null
+          const errorCode = error && typeof error.code === "string" ? error.code : undefined
+          const signal = error?.signal ? String(error.signal) : null
+          const timedOut = Boolean(error && ((error.killed && signal) || errorCode === "ETIMEDOUT"))
           resolve({
             ok: !error,
-            code: error && typeof error.code === "number" ? error.code : error ? 1 : 0,
+            code: numericExit ?? (error ? 1 : 0),
+            exitCode: numericExit,
+            errorCode,
+            timedOut,
+            signal,
             stdout: String(stdout ?? ""),
             stderr: String(stderr ?? ""),
             error: error ? String(error.message ?? error) : undefined,
@@ -36,7 +48,17 @@ export function run(cmd: string, args: string[], options: { cwd?: string; timeou
         },
       )
     } catch (err: any) {
-      resolve({ ok: false, code: 1, stdout: "", stderr: "", error: String(err?.message ?? err) })
+      resolve({
+        ok: false,
+        code: 1,
+        exitCode: null,
+        errorCode: "ESPAWN",
+        timedOut: false,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        error: String(err?.message ?? err),
+      })
     }
   })
 }

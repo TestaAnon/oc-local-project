@@ -45,8 +45,8 @@ type CronSpec = {
   doms: Set<number>
   months: Set<number>
   dows: Set<number>
-  domRestricted: boolean
-  dowRestricted: boolean
+  domStar: boolean
+  dowStar: boolean
 }
 
 function parseCronField(field: string, min: number, max: number, map?: (n: number) => number): Set<number> {
@@ -54,23 +54,24 @@ function parseCronField(field: string, min: number, max: number, map?: (n: numbe
   for (const part of field.split(",")) {
     const item = part.trim()
     if (!item) throw new Error(`empty cron field part in '${field}'`)
-    const [rangePart, stepPart] = item.split("/")
-    const step = stepPart === undefined ? 1 : Number(stepPart)
+    if (!/^(?:\*|\d+(?:-\d+)?)(?:\/\d+)?$/.test(item)) throw new Error(`invalid cron field item '${item}'`)
+    const slash = item.indexOf("/")
+    const base = slash >= 0 ? item.slice(0, slash) : item
+    const step = slash >= 0 ? Number(item.slice(slash + 1)) : 1
     if (!Number.isInteger(step) || step <= 0) throw new Error(`invalid cron step '${item}'`)
     let start = min
     let end = max
-    if (rangePart !== "*") {
-      const m = /^(\d+)(?:-(\d+))?$/.exec(rangePart)
+    if (base !== "*") {
+      const m = /^(\d+)(?:-(\d+))?$/.exec(base)
       if (!m) throw new Error(`invalid cron value '${item}'`)
       start = Number(m[1])
-      end = m[2] !== undefined ? Number(m[2]) : m[2] === undefined && item.includes("/") ? max : start
-      if (rangePart.includes("-")) end = Number(m[2])
+      end = m[2] !== undefined ? Number(m[2]) : slash >= 0 ? max : start
       if (start > end) throw new Error(`invalid cron range '${item}'`)
     }
     for (let n = start; n <= end; n += step) {
       if (n < min || n > max) {
-        if (map && (n === 7 || n === 0)) {
-          // allow 7 as Sunday for day-of-week
+        if (map && n === 7) {
+          // day-of-week 7 is Sunday, mapped to 0 below
         } else throw new Error(`cron value ${n} is out of range ${min}-${max}`)
       }
       out.add(map ? map(n) : n)
@@ -90,8 +91,8 @@ export function parseCron(expr: string): CronSpec {
     doms: parseCronField(dom, 1, 31),
     months: parseCronField(month, 1, 12),
     dows: parseCronField(dow, 0, 7, (n) => (n === 7 ? 0 : n)),
-    domRestricted: dom !== "*",
-    dowRestricted: dow !== "*",
+    domStar: dom.startsWith("*"),
+    dowStar: dow.startsWith("*"),
   }
 }
 
@@ -99,6 +100,10 @@ const WEEKDAY_INDEX: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, 
 let formatterCache = new Map<string, Intl.DateTimeFormat>()
 
 function partsFor(t: number, tz?: string): { minute: number; hour: number; day: number; month: number; dow: number } {
+  if (tz && (tz.toUpperCase() === "UTC" || tz === "Etc/UTC")) {
+    const d = new Date(t)
+    return { minute: d.getUTCMinutes(), hour: d.getUTCHours(), day: d.getUTCDate(), month: d.getUTCMonth() + 1, dow: d.getUTCDay() }
+  }
   if (tz) {
     let fmt = formatterCache.get(tz)
     if (!fmt) {
@@ -133,10 +138,19 @@ function cronMatches(spec: CronSpec, p: { minute: number; hour: number; day: num
   if (!spec.minutes.has(p.minute) || !spec.hours.has(p.hour) || !spec.months.has(p.month)) return false
   const domOk = spec.doms.has(p.day)
   const dowOk = spec.dows.has(p.dow)
-  if (spec.domRestricted && spec.dowRestricted) return domOk || dowOk
-  if (spec.domRestricted) return domOk
-  if (spec.dowRestricted) return dowOk
-  return true
+  // Vixie-style: when both day fields are restricted, either may match; if either starts with `*`, both must match.
+  if (!spec.domStar && !spec.dowStar) return domOk || dowOk
+  return domOk && dowOk
+}
+
+function domCanMatch(spec: CronSpec): boolean {
+  const maxDays = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  for (const m of spec.months) {
+    for (const d of spec.doms) {
+      if (d <= maxDays[m - 1]) return true
+    }
+  }
+  return false
 }
 
 export function nextCronAfter(expr: string, tz: string | undefined, afterTs: number): number | null {
@@ -148,8 +162,10 @@ export function nextCronAfter(expr: string, tz: string | undefined, afterTs: num
       throw new Error(`unknown time zone '${tz}'`)
     }
   }
+  // If day-of-week is a wildcard and the restricted day-of-month/month combination is impossible, stop early.
+  if (spec.dowStar && !domCanMatch(spec)) return null
   let t = Math.floor(afterTs / 60000) * 60000 + 60000
-  const limit = 370 * 24 * 60
+  const limit = (366 * 8 + 3) * 24 * 60
   for (let i = 0; i < limit; i++, t += 60000) {
     const p = partsFor(t, tz)
     if (cronMatches(spec, p)) return t
@@ -193,7 +209,7 @@ export function normalizeTrigger(
     const tz = raw.tz ? String(raw.tz) : undefined
     try {
       const next = nextCronAfter(cron, tz, now)
-      if (!next) return { ok: false, error: "cron expression has no occurrence in the next year" }
+      if (!next) return { ok: false, error: "cron expression has no occurrence in the next eight years" }
       return { ok: true, trigger: { type: "cron", cron, ...(tz ? { tz } : {}) }, nextDueAt: next }
     } catch (err: any) {
       return { ok: false, error: `invalid cron trigger: ${err?.message ?? String(err)}` }

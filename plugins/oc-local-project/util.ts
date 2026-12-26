@@ -95,6 +95,64 @@ export async function readText(file: string): Promise<string | null> {
   }
 }
 
+interface LockInfo {
+  exists: boolean
+  token?: string
+  at?: number
+  mtimeMs?: number
+}
+
+async function readLockInfo(lockPath: string): Promise<LockInfo> {
+  try {
+    const st = await fsp.stat(lockPath)
+    let token: string | undefined
+    let at: number | undefined
+    try {
+      const parsed = JSON.parse(await fsp.readFile(lockPath, "utf8"))
+      if (typeof parsed?.token === "string") token = parsed.token
+      if (typeof parsed?.at === "number") at = parsed.at
+    } catch {}
+    return { exists: true, token, at, mtimeMs: st.mtimeMs }
+  } catch {
+    return { exists: false }
+  }
+}
+
+function lockIsStale(info: LockInfo, staleMs: number, now: number): boolean {
+  if (!info.exists) return false
+  const mtimeOld = typeof info.mtimeMs === "number" && now - info.mtimeMs > staleMs
+  const atOld = !info.at || now - info.at > staleMs
+  return mtimeOld && atOld
+}
+
+async function tryReclaimLock(lockPath: string, staleMs: number): Promise<void> {
+  const reclaimPath = `${lockPath}.reclaim`
+  let reclaim: fsp.FileHandle | null = null
+  try {
+    reclaim = await fsp.open(reclaimPath, "wx")
+    await reclaim.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8")
+  } catch (err: any) {
+    if (err?.code === "EEXIST") {
+      try {
+        const st = await fsp.stat(reclaimPath)
+        if (Date.now() - st.mtimeMs > 30000) await fsp.rm(reclaimPath, { force: true }).catch(() => {})
+      } catch {}
+    }
+    return
+  }
+  try {
+    const info = await readLockInfo(lockPath)
+    if (info.exists && lockIsStale(info, staleMs, Date.now())) {
+      await fsp.rm(lockPath, { force: true }).catch(() => {})
+    }
+  } finally {
+    try {
+      await reclaim.close()
+    } catch {}
+    await fsp.rm(reclaimPath, { force: true }).catch(() => {})
+  }
+}
+
 export async function withFileLock<T>(
   lockPath: string,
   fn: () => Promise<T>,
@@ -103,41 +161,44 @@ export async function withFileLock<T>(
   const timeoutMs = options.timeoutMs ?? 60000
   const staleMs = options.staleMs ?? 180000
   await ensureDir(path.dirname(lockPath))
+  const token = crypto.randomBytes(12).toString("hex")
   const start = Date.now()
   let handle: fsp.FileHandle | null = null
   while (!handle) {
     try {
       handle = await fsp.open(lockPath, "wx")
-      await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8")
+      await handle.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8")
     } catch (err: any) {
       if (err?.code !== "EEXIST") throw err
-      let stale = false
-      try {
-        const st = await fsp.stat(lockPath)
-        if (Date.now() - st.mtimeMs > staleMs) stale = true
-        else {
-          const raw = await fsp.readFile(lockPath, "utf8").catch(() => "")
-          const parsed = JSON.parse(raw || "{}")
-          if (parsed?.at && Date.now() - parsed.at > staleMs) stale = true
-        }
-      } catch {
-        // Lock disappeared between checks; retry.
-      }
-      if (stale) {
-        await fsp.rm(lockPath, { force: true }).catch(() => {})
-        continue
-      }
+      const info = await readLockInfo(lockPath)
+      if (info.exists && lockIsStale(info, staleMs, Date.now())) await tryReclaimLock(lockPath, staleMs)
       if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for lock ${lockPath}`)
       await sleep(25 + Math.floor(Math.random() * 25))
     }
   }
+  const heartbeatMs = Math.max(1000, Math.min(15000, Math.floor(staleMs / 4)))
+  const heartbeat = setInterval(async () => {
+    try {
+      const raw = await fsp.readFile(lockPath, "utf8")
+      const parsed = JSON.parse(raw)
+      if (parsed?.token === token) {
+        const now = new Date()
+        await fsp.utimes(lockPath, now, now).catch(() => {})
+      }
+    } catch {}
+  }, heartbeatMs)
+  ;(heartbeat as any).unref?.()
   try {
     return await fn()
   } finally {
+    clearInterval(heartbeat as any)
     try {
       await handle.close()
     } catch {}
-    await fsp.rm(lockPath, { force: true }).catch(() => {})
+    try {
+      const parsed = JSON.parse(await fsp.readFile(lockPath, "utf8"))
+      if (parsed?.token === token) await fsp.rm(lockPath, { force: true }).catch(() => {})
+    } catch {}
   }
 }
 

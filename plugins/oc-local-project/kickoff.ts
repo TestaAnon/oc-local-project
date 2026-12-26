@@ -28,8 +28,10 @@ export async function buildKickoff(input: {
   followUp?: string
 }): Promise<string> {
   const { templatesDir, storeDir, state, task, workerName, token, checkout, branch, doneFile, followUp } = input
-  const workersTpl = await loadTemplate(templatesDir, "workers.md")
-  const boundariesTpl = await loadTemplate(templatesDir, "boundaries.md")
+  const storeWorkers = await readText(path.join(storeDir, "principles", "workers.md"))
+  const storeBoundaries = await readText(path.join(storeDir, "principles", "boundaries.md"))
+  const workersTpl = storeWorkers?.trim() ? storeWorkers : await loadTemplate(templatesDir, "workers.md")
+  const boundariesTpl = storeBoundaries?.trim() ? storeBoundaries : await loadTemplate(templatesDir, "boundaries.md")
   const shipTpl = task.shipPr ? await loadTemplate(templatesDir, "ship-pr.md") : ""
 
   const values: Record<string, string> = {
