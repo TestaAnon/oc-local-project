@@ -263,7 +263,7 @@ describe("PR sync and merge", () => {
     expect(t.ctx.prompts.length).toBe(1) // only the spawn kickoff; no steer
   })
 
-  test("paginated external base checks excuse PR failures and malformed run lists stay unclassified", async () => {
+  test("paginated external base checks excuse PR failures", async () => {
     const t = await setupPr("externalpages")
     t.fake.checks = [{ name: "Vercel CI", workflow: "", bucket: "fail", state: "FAILURE" }]
     t.fake.externalPaginated = true
@@ -273,7 +273,9 @@ describe("PR sync and merge", () => {
     expect(pass.action).toBe("ready")
     expect(pass.ci.baseFailing).toContain("Vercel CI")
     expect(pass.ci.unclassifiedFailing).toEqual([])
-    // A non-array gh run list response is an error, not an excuse or a crash.
+  })
+
+  test("a malformed gh run list response stays unclassified", async () => {
     const t2 = await setupPr("badrunlist")
     t2.fake.checks = [{ name: "unit", workflow: "CI", event: "pull_request", bucket: "fail", state: "FAILURE" }]
     t2.fake.runsByWorkflow["CI"] = { unexpected: true } as any
@@ -288,9 +290,10 @@ describe("PR sync and merge", () => {
   test("external base checks use the latest result per context, so a superseded failure does not excuse the PR", async () => {
     const t = await setupPr("latestexternal")
     t.fake.checks = [{ name: "Vercel CI", workflow: "", bucket: "fail", state: "FAILURE" }]
+    // Newest-first with identical timestamps: the higher status id is the newest result.
     t.fake.externalStatuses = [
-      { context: "Vercel CI", state: "failure", updated_at: "2026-01-01T00:00:00Z" },
-      { context: "Vercel CI", state: "success", updated_at: "2026-01-02T00:00:00Z" },
+      { context: "Vercel CI", state: "success", updated_at: "2026-01-02T00:00:00Z", id: 2 },
+      { context: "Vercel CI", state: "failure", updated_at: "2026-01-02T00:00:00Z", id: 1 },
     ]
     t.fake.externalCheckRuns = [
       { name: "Vercel CI", conclusion: "failure", completed_at: "2026-01-01T00:00:00Z", id: 1 },
@@ -382,6 +385,19 @@ describe("PR sync and merge", () => {
     expect(again.childrenMarkedForRetarget).toEqual([])
     const stateAgain = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(stateAgain.tasks.find((x: any) => x.id === "PRT-2").retargetPending).toBe(false)
+  })
+
+  test("an empty gh pr checks JSON array is treated as no checks reported", async () => {
+    const t = await setupPr("emptychecks")
+    t.fake.checks = []
+    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(res.ok).toBe(true)
+    expect(res.ready).toBe(false)
+    expect(res.action).toBe("no_checks")
+    expect(res.noChecksReported).toBe(true)
+    const allowed = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1, allowNoChecks: true })
+    expect(allowed.ok).toBe(true)
+    expect(allowed.ready).toBe(true)
   })
 
   test("draft PR and no-checks-reported are not ready", async () => {
@@ -557,7 +573,7 @@ describe("PR sync and merge", () => {
     const t = await setupPr("botpr")
     t.fake.pr.author.login = "dependabot"
     t.fake.viewer = "TestaAnon"
-    t.fake.checks = []
+    t.fake.checks = [{ name: "ok", workflow: "CI", event: "pull_request", bucket: "pass", state: "SUCCESS" }]
     t.fake.threads = [
       {
         id: "THB",

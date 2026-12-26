@@ -877,6 +877,26 @@ describe("round 3 audit fixes and features", () => {
     const unarchivedAgain = await t.service.projectAction(t.caller, { slug: t.slug, action: "unarchive" })
     expect(unarchivedAgain.ok).toBe(true)
     expect(unarchivedAgain.workspaceProblem).toBeUndefined()
+    // The relocation-requeued task is spawned again on the later unarchive call.
+    expect(unarchivedAgain.resumedTasks.some((r: any) => r.taskId === taskId && r.ok)).toBe(true)
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].status).toBe("In Progress")
+    expect(state.tasks[0].worker?.sessionID).toBeTruthy()
+  })
+
+  test("a transient session lookup failure during attach leaves a running worker alone", async () => {
+    const t = await setup("attachfail")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    t.ctx.session.get = async () => {
+      throw new Error("transient backend error")
+    }
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    expect(attached.reconciled).toBeUndefined()
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("running")
+    expect(state.tasks[0].worker.sessionID).toBe(spawn.worker.sessionID)
+    expect(t.ctx.synthetics.length).toBe(0)
   })
 
   test("add_decision records decisions and non-worker answers respect archive/stop guards", async () => {

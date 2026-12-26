@@ -538,7 +538,7 @@ export class ProjectService {
       // retarget flag that the child's kickoff or steer already consumed.
       const children = wasMerged
         ? []
-        : this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, remote ?? null, Date.now())
+        : this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, remote ?? "origin", Date.now())
       if (!wasMerged || r.length > 0) await this.writeProjectDocs(store, state, note)
       return {
         found: true,
@@ -554,7 +554,8 @@ export class ProjectService {
   private markChildrenForRetargetLocked(state: ProjectState, parent: TaskRecord, baseRef: string | null, remote: string | null, now: number): string[] {
     const children: string[] = []
     for (const child of state.tasks) {
-      if (child.id === parent.id || child.parentId !== parent.id) continue
+      if (child.id.toLowerCase() === parent.id.toLowerCase()) continue
+      if (!child.parentId || String(child.parentId).toLowerCase() !== parent.id.toLowerCase()) continue
       if (child.status === "Done" || child.status === "Canceled") continue
       child.retargetPending = true
       child.retargetBaseRef = baseRef ?? child.retargetBaseRef ?? null
@@ -911,7 +912,7 @@ export class ProjectService {
       const workers = await loadTemplate(this.templatesDir, "workers.md")
       const boundaries = await loadTemplate(this.templatesDir, "boundaries.md")
 
-      const state = emptyState({ slug, prefix, workspace, coordinatorSessionID: caller.sessionID })
+      let state = emptyState({ slug, prefix, workspace, coordinatorSessionID: caller.sessionID })
       const now = Date.now()
       const taskInputs: any[] = Array.isArray(args.tasks) ? args.tasks : []
       for (const item of taskInputs) {
@@ -966,26 +967,35 @@ export class ProjectService {
       let gitIdentity: any = null
       let needsApproval = false
       let gitWarning: string | undefined
+      let identityNote: { name: string; email: string; setName: boolean; setEmail: boolean } | null = null
+      let approvalEntry: { repo: string; files: string[]; secrets?: string[]; createdGitignore: boolean } | null = null
       if (args.initGit !== false) {
         const idRes = await ensureGitIdentity(workspace, slug, { gitName: args.gitName, gitEmail: args.gitEmail })
         gitIdentity = idRes
         if (!idRes.ok && idRes.needsApproval) {
           needsApproval = true
-          setPendingInitialCommit(state, workspace, {
+          approvalEntry = {
             repo: workspace,
             files: idRes.files ?? [],
             secrets: idRes.secrets ?? [],
             createdGitignore: Boolean(idRes.createdGitignore),
-          })
+          }
         } else if (!idRes.ok) {
           gitWarning = idRes.message ?? "git identity check failed"
-          state.gitError = gitWarning
-        } else if (idRes.identity && (idRes.identity.setName || idRes.identity.setEmail) && state.overnight?.planFile) {
-          await this.noteGitIdentityInPlan(store, state, idRes.identity, workspace)
+        } else if (idRes.identity && (idRes.identity.setName || idRes.identity.setEmail)) {
+          identityNote = idRes.identity
         }
       }
       await withFileLock(store.lock, async () => {
-        await saveState(store.dir, state)
+        // The project is already visible; reload so concurrent task/state edits made during git setup survive.
+        const latest = (await loadState(store.dir)) ?? state
+        if (approvalEntry) setPendingInitialCommit(latest, workspace, approvalEntry)
+        else if (gitWarning) latest.gitError = gitWarning
+        else if (identityNote && latest.overnight?.planFile) {
+          await this.noteGitIdentityInPlan(store, latest, identityNote, workspace)
+        }
+        await saveState(store.dir, latest)
+        state = latest
       })
 
       const pending = getPendingInitialCommit(state, workspace)
@@ -1101,6 +1111,7 @@ export class ProjectService {
     // checkout and worker done file at files that were never moved. Wait until active tasks are finished.
     const blockingTasks = state.tasks.filter((t) => {
       if (t.status !== "In Progress" && t.status !== "For Review") return false
+      if (!samePath(t.repo, oldWorkspace)) return false
       if (!(t.checkout || t.branch || t.worker)) return false
       const parked = Boolean(t.archiveStopped || t.stoppedByOwner)
       const workerActive = Boolean(t.worker && ["running", "starting", "finishing"].includes(t.worker.status))
@@ -1150,7 +1161,7 @@ export class ProjectService {
           task.archiveStopped = false
           task.stoppedByOwner = false
           task.checkoutBlocker = null
-          task.pr = null
+          task.relocationRequeued = true
           requeuedTasks.push(task.id)
         }
       }
@@ -1221,7 +1232,7 @@ export class ProjectService {
     const result = await this.withProject(slug, async (state, store) => {
       let relocation: any = null
       let checkoutRecovery: any[] = []
-      if (!wake && !state.archived) {
+      if (!wake && !state.archived && !state.ownerStop) {
         if (await this.workspaceProblem(state, store.dir)) {
           relocation = await this.relocateWorkspaceLocked(state, store, args.newWorkspace)
         }
@@ -1325,15 +1336,12 @@ export class ProjectService {
           const idleAt = info?.time?.idle
           const busyAt = info?.time?.busy
           const isIdle = idleAt !== undefined && idleAt !== null && (!busyAt || idleAt >= busyAt)
-          if (!info || isIdle || info.outcome) {
-            const r = await this.onIdle(w.sessionID)
+          if (info && (isIdle || info.outcome)) {
+            const r = await this.onIdle(w.sessionID, undefined, { verifyIdle: true })
             if ((r as any).handled) reconciled.push({ taskId: t.id, ...(r as any) })
           }
         } catch {
-          if (w.sessionID) {
-            const r = await this.onIdle(w.sessionID).catch(() => null)
-            if (r && (r as any).handled) reconciled.push({ taskId: t.id, ...(r as any) })
-          }
+          // A transient session lookup failure must not finalize a still-running worker.
         }
       }
     }
@@ -1663,9 +1671,10 @@ export class ProjectService {
           }
         }
       }
-      const resumeTasks: string[] = []
+      const resumeTasks: { taskId: string; spawn: boolean }[] = []
       for (const t of state.tasks) {
-        if (t.status === "In Progress" && t.archiveStopped && !t.awaitingOwner) resumeTasks.push(t.id)
+        if (t.status === "In Progress" && t.archiveStopped && !t.awaitingOwner) resumeTasks.push({ taskId: t.id, spawn: false })
+        else if (t.status === "Queued" && t.relocationRequeued) resumeTasks.push({ taskId: t.id, spawn: true })
       }
       await this.writeProjectDocs(store, state, `${dateString(now)} — unarchived.`)
       return { ownerStillStopped: false as const, workspaceProblem: null as string | null, bindings, resumeTasks }
@@ -1691,15 +1700,18 @@ export class ProjectService {
         message: `The project is unarchived, but the workspace needs attention (${problem}). Tasks and watches remain paused: run attach to relocate or fix the workspace, then call unarchive again to resume them.`,
       }
     }
-    for (const taskId of phase.resumeTasks) {
+    for (const item of phase.resumeTasks) {
+      const taskId = item.taskId
       try {
-        const res = await this.workerAction(caller, {
-          action: "steer",
-          slug,
-          taskId,
-          kind: "resume",
-          message: "The project was unarchived. Continue the task from where it stopped, run the done-bar checks, and write the done file again.",
-        })
+        const res = item.spawn
+          ? await this.workerAction(caller, { action: "spawn", slug, taskId })
+          : await this.workerAction(caller, {
+              action: "steer",
+              slug,
+              taskId,
+              kind: "resume",
+              message: "The project was unarchived. Continue the task from where it stopped, run the done-bar checks, and write the done file again.",
+            })
         if (res?.ok === false) resumedParents.push({ taskId, ok: false, error: res.error ?? "resume failed" })
         else resumedParents.push({ taskId, ok: true })
       } catch (err: any) {
@@ -1784,10 +1796,12 @@ export class ProjectService {
           else if (isReportWatch(w) && w.at <= now) w.at = now
         }
       }
-      const resumeTasks: string[] = []
+      const resumeTasks: { taskId: string; spawn: boolean }[] = []
       for (const t of state.tasks) {
         if (t.status === "In Progress" && !t.awaitingOwner && (t.stoppedByOwner || t.archiveStopped)) {
-          resumeTasks.push(t.id)
+          resumeTasks.push({ taskId: t.id, spawn: false })
+        } else if (t.status === "Queued" && t.relocationRequeued) {
+          resumeTasks.push({ taskId: t.id, spawn: true })
         }
       }
       if (!wasStopped && !hadStopPausedWatches && resumeTasks.length === 0) return { already: true, resumeTasks: [] as string[] }
@@ -1810,15 +1824,18 @@ export class ProjectService {
         message: `Continued, but the workspace needs attention (${(phase as any).workspaceProblem}). Tasks and watches remain paused: run attach to relocate or fix the workspace, then call continue again.`,
       }
     }
-    for (const taskId of phase.resumeTasks) {
+    for (const item of phase.resumeTasks) {
+      const taskId = item.taskId
       try {
-        const res = await this.workerAction(caller, {
-          action: "steer",
-          slug,
-          taskId,
-          kind: "resume",
-          message: "The owner said continue. Continue the task from where it stopped, run the done-bar checks, and write the done file again.",
-        })
+        const res = item.spawn
+          ? await this.workerAction(caller, { action: "spawn", slug, taskId })
+          : await this.workerAction(caller, {
+              action: "steer",
+              slug,
+              taskId,
+              kind: "resume",
+              message: "The owner said continue. Continue the task from where it stopped, run the done-bar checks, and write the done file again.",
+            })
         if (res?.ok === false) resumed.push({ taskId, ok: false, error: res.error ?? "resume failed" })
         else resumed.push({ taskId, ok: true })
       } catch (err: any) {
@@ -2007,6 +2024,8 @@ export class ProjectService {
     const toInterrupt: string[] = []
     const warnings: string[] = []
     const result = await this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing task status." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing task status." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
       const now = Date.now()
@@ -2362,6 +2381,7 @@ export class ProjectService {
       task.checkout = checkout
       task.branch = branch
       task.sharedBranch = sharedBranch
+      task.relocationRequeued = false
       task.updatedAt = Date.now()
 
       const doneFile = this.doneFilePath(state.workspace, task.id)
@@ -2626,6 +2646,11 @@ export class ProjectService {
         task.status = "In Progress"
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.issueHead = null
+        task.issueTokens = []
+        task.issueRedirects = 0
+        task.conflictHead = null
+        task.conflictRedirects = 0
         if (task.retargetPending) {
           task.retargetPending = false
           if (task.retargetBaseRef) task.pr = { ...(task.pr ?? {}), baseRef: task.retargetBaseRef }
@@ -3088,6 +3113,13 @@ export class ProjectService {
       if (text.startsWith("[")) {
         try {
           const checks = JSON.parse(text)
+          if (Array.isArray(checks) && checks.length === 0) {
+            if (attempt < 2) {
+              await sleep(1500)
+              continue
+            }
+            return { ok: true, checks: [], noChecksReported: true }
+          }
           return { ok: true, checks: Array.isArray(checks) ? checks : [], noChecksReported: false }
         } catch (err: any) {
           return { ok: false, error: `could not parse gh pr checks output: ${String(err?.message ?? err)}` }
@@ -3290,8 +3322,10 @@ export class ProjectService {
               idx++
               if (!wanted.has(n)) continue
               const ts = Date.parse(String(st?.updated_at ?? st?.created_at ?? "")) || 0
+              const idNum = Number(st?.id)
+              const rank = Number.isFinite(idNum) ? idNum : -idx
               const prev = latest.get(n)
-              if (!prev || ts > prev.ts || (ts === prev.ts && idx >= prev.rank)) latest.set(n, { item: st, ts, rank: idx })
+              if (!prev || ts > prev.ts || (ts === prev.ts && rank > prev.rank)) latest.set(n, { item: st, ts, rank })
             }
             for (const [n, { item: st }] of latest.entries()) {
               if (["failure", "error"].includes(String(st?.state ?? "").toLowerCase())) {
@@ -3590,8 +3624,9 @@ export class ProjectService {
         }
         // Count conflict redirects per worker across heads, not per head: a worker that pushes a new head which
         // still conflicts is still making no progress and is replaced after the second conflict steer.
-        const prev = Number(task.conflictRedirects ?? 0)
-        const next = prev + 1
+        const prevConflict = Number(task.conflictRedirects ?? 0)
+        const prevIssue = Number(task.issueRedirects ?? 0)
+        const next = prevConflict + prevIssue + 1
         return { next, replace: next >= 2 }
       })
       if ((prep as any).error) return { ok: false, error: (prep as any).error }
@@ -3760,7 +3795,7 @@ export class ProjectService {
       const seen = sameHead ? (t.issueTokens ?? []) : []
       // Redirects count per worker across heads: a new failing head does not wipe the redirect history, only the
       // seen-token set. A replacement resets issueRedirects to 0 when it is written after the steer.
-      const redirects = t.issueRedirects ?? 0
+      const redirects = (t.issueRedirects ?? 0) + (t.conflictRedirects ?? 0)
       if (tokens.length > 0) {
         const newTokens = tokens.filter((x) => !seen.includes(x))
         if (newTokens.length > 0) {
@@ -3931,6 +3966,20 @@ export class ProjectService {
       if (!(await localBranchExists(repo, baseBranch))) return { ok: false, merged: false, error: `Base branch '${baseBranch}' does not exist locally.` }
       if (baseBranch === branch) return { ok: false, merged: false, error: `Task branch ${branch} is already the shared checkout's branch.` }
       if (!(await localBranchExists(repo, branch))) return { ok: false, merged: false, error: `Task branch '${branch}' does not exist locally.` }
+      const activeShared = state.tasks.find((t) => {
+        if (t.id === task.id) return false
+        if (t.status !== "In Progress" && t.status !== "For Review") return false
+        if (t.form !== "shared") return false
+        const branches = [t.branch, t.sharedBranch].filter(Boolean) as string[]
+        return branches.some((b) => b === baseBranch || (current !== null && b === current))
+      })
+      if (activeShared) {
+        return {
+          ok: false,
+          merged: false,
+          error: `The shared checkout or base branch is in use by active shared-form task ${activeShared.id}; wait for it to finish or cancel it before a local merge.`,
+        }
+      }
 
       return this.withRepoOp(repo, async () => {
         const st = await statusPorcelain(repo)
@@ -3965,6 +4014,7 @@ export class ProjectService {
         if (!merge.ok) {
           await git(repo, ["merge", "--abort"]).catch(() => {})
           if (switched && current) await switchBranch(repo, current).catch(() => {})
+          else if (switched && originalHead) await git(repo, ["switch", "--detach", originalHead]).catch(() => {})
           return { ok: false, merged: false, error: `git merge ${branch} failed: ${(merge.stderr || merge.stdout || merge.error || "").trim()}` }
         }
         const commit = await headSha(repo)

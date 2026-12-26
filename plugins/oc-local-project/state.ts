@@ -85,6 +85,7 @@ export interface TaskRecord {
   pr?: PrRef | null
   shipPr?: boolean
   doc?: string | null
+  relocationRequeued?: boolean
   parentId?: string | null
   joins?: string[]
   awaitingOwner?: boolean
