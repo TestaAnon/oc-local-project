@@ -1,6 +1,6 @@
 # oc-local-project
 
-Current plugin version: **0.2.2**.
+Current plugin version: **0.3.0**.
 
 A local, non-cloud version of the Grok Build Projects workflow for OpenCode V2 (tested on 2.6.7+). The session that starts it becomes the coordinator of a local project: it keeps a persistent store on disk, binds the workspace so later sessions pick the project up, and delegates product work to background worker subagents.
 

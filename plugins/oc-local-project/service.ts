@@ -306,6 +306,7 @@ function taskWorkerSummary(task: TaskRecord): any {
     sessionID: w.sessionID,
     ownerSessionID: w.ownerSessionID,
     agent: w.agent,
+    model: w.model ?? null,
     attempt: w.attempt,
     redirects: w.redirects,
     status: w.status,
@@ -846,6 +847,7 @@ export class ProjectService {
     if (action === "add_workspace") return this.addWorkspace(caller, args ?? {})
     if (action === "remove_workspace") return this.removeWorkspace(caller, args ?? {})
     if (action === "write_bindings") return this.writeBindingsAction(caller, args ?? {})
+    if (action === "set_worker_model") return this.setWorkerModel(caller, args ?? {})
     throw new Error(`Unknown project action '${action}'.`)
   }
 
@@ -2083,6 +2085,7 @@ export class ProjectService {
           parentId: data.parentId ?? null,
           goalId: data.goalId ? String(data.goalId) : null,
           joins: Array.isArray(data.joins) ? data.joins.map(String) : [],
+          tag: data.tag ? String(data.tag).trim().toLowerCase() || null : null,
           createdAt: now,
           updatedAt: now,
         }
@@ -2125,6 +2128,7 @@ export class ProjectService {
       if (typeof patch.shipPr === "boolean") task.shipPr = patch.shipPr
       if (patch.doc !== undefined) task.doc = textField(patch.doc)
       if (Array.isArray(patch.joins)) task.joins = patch.joins.map(String)
+      if (patch.tag !== undefined) task.tag = patch.tag === null || String(patch.tag).trim() === "" ? null : String(patch.tag).trim().toLowerCase()
       if (patch.parentId !== undefined) task.parentId = patch.parentId ? String(patch.parentId) : null
       if (patch.goalId !== undefined) task.goalId = patch.goalId ? String(patch.goalId) : null
       task.updatedAt = Date.now()
@@ -2380,6 +2384,12 @@ export class ProjectService {
       const nextGoal = args.goal !== undefined ? textField(args.goal) : task.goal ?? task.title
       const nextDoneBar = args.doneBar !== undefined ? textField(args.doneBar) : task.doneBar ?? ""
       const nextConstraints = args.constraints !== undefined ? textField(args.constraints) : task.constraints ?? ""
+      const nextTag =
+        args.tag !== undefined
+          ? args.tag === null || String(args.tag).trim() === ""
+            ? null
+            : String(args.tag).trim().toLowerCase()
+          : task.tag ?? null
       const nextShipPr = typeof args.shipPr === "boolean" ? args.shipPr : Boolean(task.shipPr)
       let nextPr: PrRef | null = task.pr ?? null
       if (args.pr !== undefined) {
@@ -2500,6 +2510,7 @@ export class ProjectService {
       task.goal = nextGoal
       task.doneBar = nextDoneBar
       task.constraints = nextConstraints
+      task.tag = nextTag
       task.shipPr = nextShipPr
       task.pr = nextPr
       task.form = form
@@ -2525,8 +2536,8 @@ export class ProjectService {
       const archive = await this.archiveReport(store, task.id, oldWorker?.attempt ?? prevToken)
       const token = opts.token ?? (await this.allocateToken(store, task.id, prevToken))
 
-      // Use an explicit model when given; otherwise the worker agent's configured model, then the coordinator session's model.
-      let effectiveModel = requestedModel
+      // Explicit model > tag-mapped project model > project default > worker agent model > coordinator session model.
+      let effectiveModel = requestedModel ?? this.resolveProjectWorkerModel(state, task)
       if (!effectiveModel) {
         try {
           const agentList: any = await this.ctx.agent?.list?.()
@@ -2652,13 +2663,83 @@ export class ProjectService {
 
   private parseModel(input: any): { providerID: string; id: string; variant?: string } | null {
     if (!input) return null
-    if (typeof input === "object" && input.providerID && input.id) return input
+    if (typeof input === "object" && input.providerID && input.id) {
+      const out: { providerID: string; id: string; variant?: string } = {
+        providerID: String(input.providerID),
+        id: String(input.id),
+      }
+      if (input.variant) out.variant = String(input.variant)
+      return out
+    }
     if (typeof input === "string" && input.includes("/")) {
-      const [providerID, ...rest] = input.split("/")
-      const id = rest.join("/")
-      if (providerID && id) return { providerID, id }
+      const raw = input.trim()
+      const slash = raw.indexOf("/")
+      if (slash <= 0) return null
+      const providerID = raw.slice(0, slash).trim()
+      let rest = raw.slice(slash + 1).trim()
+      let variant: string | undefined
+      const hash = rest.lastIndexOf("#")
+      if (hash >= 0) {
+        variant = rest.slice(hash + 1).trim() || undefined
+        rest = rest.slice(0, hash).trim()
+      }
+      if (providerID && rest) return { providerID, id: rest, ...(variant ? { variant } : {}) }
     }
     return null
+  }
+
+  private formatModel(model: { providerID: string; id: string; variant?: string }): string {
+    return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
+  }
+
+  private resolveProjectWorkerModel(
+    state: ProjectState,
+    task: TaskRecord,
+  ): { providerID: string; id: string; variant?: string } | null {
+    const tag = task.tag ? String(task.tag).trim().toLowerCase() : ""
+    if (tag && state.workerModels?.[tag]) {
+      const mapped = this.parseModel(state.workerModels[tag])
+      if (mapped) return mapped
+    }
+    if (state.workerModel) return this.parseModel(state.workerModel)
+    return null
+  }
+
+  private async setWorkerModel(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing worker model settings." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing worker model settings." }
+      const tag = args.tag !== undefined && args.tag !== null && String(args.tag).trim() ? String(args.tag).trim().toLowerCase() : ""
+      let canonical: string | null = null
+      const rawModel = args.model
+      if (rawModel !== undefined && rawModel !== null && rawModel !== "") {
+        const parsed = this.parseModel(rawModel)
+        if (!parsed) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or { providerID, id, variant? }." }
+        canonical = this.formatModel(parsed)
+      }
+      if (tag) {
+        state.workerModels = state.workerModels ?? {}
+        if (canonical) state.workerModels[tag] = canonical
+        else delete state.workerModels[tag]
+      } else {
+        state.workerModel = canonical
+      }
+      await this.writeProjectDocs(store, state, `${dateString()} — worker model setting updated.`)
+      return {
+        ok: true,
+        workerModel: state.workerModel ?? null,
+        workerModels: state.workerModels ?? {},
+        message: tag
+          ? canonical
+            ? `Tag '${tag}' worker model set to ${canonical}.`
+            : `Tag '${tag}' worker model mapping cleared.`
+          : canonical
+            ? `Project default worker model set to ${canonical}.`
+            : "Project default worker model cleared.",
+      }
+    })
   }
 
   private async steerWorker(caller: Caller, slug: string, args: any): Promise<ToolResult> {
@@ -2729,7 +2810,7 @@ export class ProjectService {
         } catch {}
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
-        const replacementModel = modelOverride ?? worker.model ?? null
+        const replacementModel = modelOverride ?? this.resolveProjectWorkerModel(state, task) ?? worker.model ?? null
         let child: any = null
         try {
           child = await this.ctx.session.create({

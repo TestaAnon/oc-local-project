@@ -89,6 +89,7 @@ export interface TaskRecord {
   relocationRequeued?: boolean
   parentId?: string | null
   joins?: string[]
+  tag?: string | null
   awaitingOwner?: boolean
   ownerQuestion?: string | null
   archiveStopped?: boolean
@@ -181,6 +182,8 @@ export interface ProjectState {
   nextWorker: number
   createdAt: string
   coordinatorSessionID?: string | null
+  workerModel?: string | null
+  workerModels?: Record<string, string>
   tasks: TaskRecord[]
   watches: WatchRecord[]
   decisions?: { at: number; text: string }[]
@@ -624,6 +627,8 @@ export function projectSummary(state: ProjectState): any {
     archived: state.archived,
     ownerStop: state.ownerStop,
     coordinatorSessionID: state.coordinatorSessionID ?? null,
+    workerModel: state.workerModel ?? null,
+    workerModels: state.workerModels ?? {},
     inProgress: state.tasks.filter((t) => t.status === "In Progress").map((t) => ({ id: t.id, title: t.title, worker: t.worker?.name ?? null, status: t.worker?.status ?? null })),
     forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => ({ id: t.id, title: t.title })),
     queued: state.tasks.filter((t) => t.status === "Queued").map((t) => ({ id: t.id, title: t.title })),

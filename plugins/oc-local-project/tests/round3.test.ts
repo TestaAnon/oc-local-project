@@ -1054,4 +1054,81 @@ describe("round 3 audit fixes and features", () => {
     expect(state.tasks[0].worker.status).toBe("finished")
     expect(state.tasks[0].worker.handledLine).toBe("none")
   })
+
+  test("model variants and project/tag worker-model defaults apply at spawn and replacement", async () => {
+    const t = await setup("modeldefaults")
+    const task1 = `${t.prefix}-1`
+    const setDefault = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_model",
+      model: "opencode-go/deepseek-v4.1-flash#high",
+    })
+    expect(setDefault.ok).toBe(true)
+    const setMedia = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_model",
+      tag: "Media",
+      model: "opencode-go/muse-ember-1.1#high",
+    })
+    expect(setMedia.ok).toBe(true)
+    const created = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Audio review", goal: "review audio", doneBar: "reviewed", tag: "media" }],
+    })
+    expect(created.ok).toBe(true)
+    const mediaId = created.created[0].id
+
+    const s1 = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: task1 })
+    expect(s1.ok).toBe(true)
+    expect(s1.worker.model).toEqual({ providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" })
+    expect(t.ctx.created[0].input.model).toEqual({ providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" })
+
+    const s2 = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: mediaId })
+    expect(s2.ok).toBe(true)
+    expect(s2.worker.model).toEqual({ providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" })
+
+    // A replacement picks up the current tag mapping when no explicit model is passed.
+    await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_model",
+      tag: "media",
+      model: "opencode-go/other-model#low",
+    })
+    const replaced = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "steer",
+      taskId: mediaId,
+      kind: "corrective",
+      replace: true,
+      message: "retry with the new media model",
+    })
+    expect(replaced.ok).toBe(true)
+    expect(replaced.replaced).toBe(true)
+    expect(replaced.worker.model).toEqual({ providerID: "opencode-go", id: "other-model", variant: "low" })
+
+    // Explicit string model with a variant wins over project defaults.
+    const third = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Manual model", goal: "g", doneBar: "d" }],
+    })
+    const s3 = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "spawn",
+      taskId: third.created[0].id,
+      model: "opencode-go/third-model#max",
+    })
+    expect(s3.ok).toBe(true)
+    expect(s3.worker.model).toEqual({ providerID: "opencode-go", id: "third-model", variant: "max" })
+
+    const cleared = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_model",
+      tag: "media",
+      model: null,
+    })
+    expect(cleared.ok).toBe(true)
+    expect(cleared.workerModels.media).toBeUndefined()
+  })
 })
