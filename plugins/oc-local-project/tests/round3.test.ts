@@ -985,4 +985,41 @@ describe("round 3 audit fixes and features", () => {
     state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(state.tasks[0].awaitingOwner).toBe(true)
   })
+
+  test("continue does not re-wake a worker that already finished and is awaiting review", async () => {
+    const t = await setup("continuefinished")
+    const taskId = `${t.prefix}-1`
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const finished = await finish(t.service, t.ctx, t.slug, taskId, "none", "finished report")
+    expect(finished.workerStatus).toBe("finished")
+    const stopped = await t.service.projectAction(t.caller, { slug: t.slug, action: "stop" })
+    expect(stopped.ok).toBe(true)
+    const promptsBefore = t.ctx.prompts.length
+    const stateBefore = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const attemptBefore = stateBefore.tasks[0].worker.attempt
+    const cont = await t.service.projectAction(t.caller, { slug: t.slug, action: "continue" })
+    expect(cont.ok).toBe(true)
+    expect(cont.resumedTasks.some((r: any) => r.taskId === taskId)).toBe(false)
+    expect(t.ctx.prompts.length).toBe(promptsBefore)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.attempt).toBe(attemptBefore)
+    expect(state.tasks[0].worker.status).toBe("finished")
+    expect(state.tasks[0].stoppedByOwner).toBe(false)
+  })
+
+  test("a coordinator session without a binding resolves its recorded project slug", async () => {
+    const t = await setup("slugresolve")
+    const unbound: Caller = { sessionID: "ses_coord", location: path.join(ROOT, "not-a-project") }
+    const list = await t.service.taskAction(unbound, { action: "list" })
+    expect(list.ok).toBe(true)
+    expect(list.project.slug).toBe(t.slug)
+  })
+
+  test("worker names strip a leading task id from the derived label", async () => {
+    const t = await setup("nameclean", { tasks: [{ title: "NAM 1 Depth pass", goal: "g", doneBar: "d" }] })
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    expect(spawn.ok).toBe(true)
+    expect(spawn.worker.name).toBe(`W-1 ${taskId} Depth pass`)
+  })
 })

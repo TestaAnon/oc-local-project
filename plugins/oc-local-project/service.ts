@@ -451,6 +451,19 @@ export class ProjectService {
     }
     const binding = await readBindingAt(caller.location)
     if (!binding) {
+      if (caller.sessionID) {
+        const all = await loadAllStates(this.dataDir)
+        const mine = all.filter((x) => x.state.coordinatorSessionID === caller.sessionID)
+        if (mine.length === 1) {
+          const found = mine[0]
+          return { slug: found.slug, store: storePaths(this.dataDir, found.slug), state: found.state }
+        }
+        if (mine.length > 1) {
+          throw new Error(
+            `No local project is bound to ${caller.location}, and several projects record this session as coordinator: ${mine.map((m) => m.slug).sort().join(", ")}. Pass the project slug explicitly.`,
+          )
+        }
+      }
       throw new Error(`No local project is bound to ${caller.location}. Pass the project slug explicitly.`)
     }
     if (binding.slug) {
@@ -662,7 +675,24 @@ export class ProjectService {
     }
     const n = state.nextWorker
     state.nextWorker = n + 1
-    const words = task.title
+    const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const idVariants = [...new Set([task.id, task.id.replace(/[-\s]+/g, " "), task.id.replace(/[-\s]+/g, "")])]
+      .map((v) => v.trim())
+      .filter(Boolean)
+    let cleanedTitle = task.title.trim()
+    for (let pass = 0; pass < 2; pass++) {
+      let stripped = false
+      for (const variant of idVariants) {
+        const re = new RegExp(`^(?:\\[|\\(|#)?${escape(variant)}(?:\\]|\\))?(?:$|[\\s:–—-]+)`, "i")
+        if (re.test(cleanedTitle)) {
+          cleanedTitle = cleanedTitle.replace(re, "")
+          stripped = true
+          break
+        }
+      }
+      if (!stripped) break
+    }
+    const words = cleanedTitle
       .replace(/[^A-Za-z0-9 ]+/g, " ")
       .split(/\s+/)
       .filter(Boolean)
@@ -1859,6 +1889,16 @@ export class ProjectService {
       const resumeTasks: { taskId: string; spawn: boolean }[] = []
       for (const t of state.tasks) {
         if (t.status === "In Progress" && !t.awaitingOwner && (t.stoppedByOwner || t.archiveStopped)) {
+          const w = t.worker
+          const hasCompletedResult = Boolean(w && (w.status === "finished" || w.pending || w.handledLine))
+          if (hasCompletedResult || (w && (w.status === "cancelled" || w.status === "replaced"))) {
+            // Completed work stays idle for review/steer; continue must not mint a new attempt for it.
+            if (w && hasCompletedResult && w.status === "stopped") w.status = "finished"
+            t.stoppedByOwner = false
+            t.archiveStopped = false
+            t.updatedAt = now
+            continue
+          }
           resumeTasks.push({ taskId: t.id, spawn: false })
         } else if (t.status === "Queued" && t.relocationRequeued) {
           resumeTasks.push({ taskId: t.id, spawn: true })
