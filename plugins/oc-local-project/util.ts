@@ -70,12 +70,19 @@ export async function atomicWrite(file: string, content: string): Promise<void> 
   await ensureDir(path.dirname(file))
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
   await fsp.writeFile(tmp, content, "utf8")
-  try {
-    await fsp.rename(tmp, file)
-  } catch {
-    await fsp.writeFile(file, content, "utf8")
-    await fsp.rm(tmp, { force: true }).catch(() => {})
+  let lastError: any = null
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try {
+      await fsp.rename(tmp, file)
+      return
+    } catch (err) {
+      lastError = err
+      // Never fall back to truncating the live file in place: a concurrent reader could see partial JSON.
+      await sleep(25 * (attempt + 1))
+    }
   }
+  await fsp.rm(tmp, { force: true }).catch(() => {})
+  throw new Error(`atomic write to ${file} failed: ${String((lastError as any)?.message ?? lastError)}`)
 }
 
 export async function readJson<T>(file: string, fallback: T): Promise<T> {
@@ -125,31 +132,46 @@ function lockIsStale(info: LockInfo, staleMs: number, now: number): boolean {
   return mtimeOld && atOld
 }
 
-async function tryReclaimLock(lockPath: string, staleMs: number): Promise<void> {
-  const reclaimPath = `${lockPath}.reclaim`
-  let reclaim: fsp.FileHandle | null = null
-  try {
-    reclaim = await fsp.open(reclaimPath, "wx")
-    await reclaim.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8")
-  } catch (err: any) {
-    if (err?.code === "EEXIST") {
-      try {
-        const st = await fsp.stat(reclaimPath)
-        if (Date.now() - st.mtimeMs > 30000) await fsp.rm(reclaimPath, { force: true }).catch(() => {})
-      } catch {}
-    }
-    return
-  }
-  try {
-    const info = await readLockInfo(lockPath)
-    if (info.exists && lockIsStale(info, staleMs, Date.now())) {
-      await fsp.rm(lockPath, { force: true }).catch(() => {})
-    }
-  } finally {
+async function acquireGate(gatePath: string, waitMs = 5000): Promise<fsp.FileHandle | null> {
+  const start = Date.now()
+  while (true) {
     try {
-      await reclaim.close()
+      const handle = await fsp.open(gatePath, "wx")
+      try {
+        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8")
+        return handle
+      } catch (err) {
+        try {
+          await handle.close()
+        } catch {}
+        await fsp.rm(gatePath, { force: true }).catch(() => {})
+        throw err
+      }
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") throw err
+      try {
+        const st = await fsp.stat(gatePath)
+        if (Date.now() - st.mtimeMs > 30000) await fsp.rm(gatePath, { force: true }).catch(() => {})
+      } catch {}
+      if (Date.now() - start > waitMs) return null
+      await sleep(10 + Math.floor(Math.random() * 15))
+    }
+  }
+}
+
+async function releaseGate(gatePath: string, handle: fsp.FileHandle | null): Promise<void> {
+  if (handle) {
+    try {
+      await handle.close()
     } catch {}
-    await fsp.rm(reclaimPath, { force: true }).catch(() => {})
+  }
+  for (let i = 0; i < 5; i++) {
+    try {
+      await fsp.rm(gatePath, { force: true })
+      return
+    } catch {
+      await sleep(15)
+    }
   }
 }
 
@@ -158,25 +180,62 @@ export async function withFileLock<T>(
   fn: () => Promise<T>,
   options: { timeoutMs?: number; staleMs?: number } = {},
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 60000
-  const staleMs = options.staleMs ?? 180000
+  const timeoutMs = options.timeoutMs ?? 10 * 60_000
+  const staleMs = options.staleMs ?? 180_000
+  const gatePath = `${lockPath}.gate`
   await ensureDir(path.dirname(lockPath))
   const token = crypto.randomBytes(12).toString("hex")
   const start = Date.now()
   let handle: fsp.FileHandle | null = null
-  while (!handle) {
+
+  const tryCreate = async (): Promise<fsp.FileHandle | null> => {
+    let h: fsp.FileHandle
     try {
-      handle = await fsp.open(lockPath, "wx")
-      await handle.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8")
+      h = await fsp.open(lockPath, "wx")
     } catch (err: any) {
-      if (err?.code !== "EEXIST") throw err
-      const info = await readLockInfo(lockPath)
-      if (info.exists && lockIsStale(info, staleMs, Date.now())) await tryReclaimLock(lockPath, staleMs)
+      if (err?.code === "EEXIST") return null
+      throw err
+    }
+    try {
+      await h.writeFile(JSON.stringify({ token, pid: process.pid, at: Date.now() }), "utf8")
+      return h
+    } catch (err) {
+      try {
+        await h.close()
+      } catch {}
+      await fsp.rm(lockPath, { force: true }).catch(() => {})
+      throw err
+    }
+  }
+
+  while (!handle) {
+    // Every inspect/reclaim/create decision happens under a short gate, so a reclaim can never delete a lock
+    // that another waiter created between the staleness check and the removal.
+    const gate = await acquireGate(gatePath)
+    if (!gate) {
+      if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for lock ${lockPath}`)
+      await sleep(25)
+      continue
+    }
+    try {
+      handle = await tryCreate()
+      if (!handle) {
+        const info = await readLockInfo(lockPath)
+        if (info.exists && lockIsStale(info, staleMs, Date.now())) {
+          await fsp.rm(lockPath, { force: true }).catch(() => {})
+          handle = await tryCreate()
+        }
+      }
+    } finally {
+      await releaseGate(gatePath, gate)
+    }
+    if (!handle) {
       if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for lock ${lockPath}`)
       await sleep(25 + Math.floor(Math.random() * 25))
     }
   }
-  const heartbeatMs = Math.max(1000, Math.min(15000, Math.floor(staleMs / 4)))
+
+  const heartbeatMs = Math.max(1000, Math.min(10000, Math.floor(staleMs / 4)))
   const heartbeat = setInterval(async () => {
     try {
       const raw = await fsp.readFile(lockPath, "utf8")
@@ -197,12 +256,21 @@ export async function withFileLock<T>(
     } catch {}
     try {
       const parsed = JSON.parse(await fsp.readFile(lockPath, "utf8"))
-      if (parsed?.token === token) await fsp.rm(lockPath, { force: true }).catch(() => {})
+      if (parsed?.token === token) {
+        for (let i = 0; i < 5; i++) {
+          try {
+            await fsp.rm(lockPath, { force: true })
+            break
+          } catch {
+            await sleep(15)
+          }
+        }
+      }
     } catch {}
   }
 }
 
-const RESERVED_SLUGS = new Set(["list", "new", "archive", "unarchive"])
+const RESERVED_SLUGS = new Set(["list", "new", "archive", "unarchive", "import"])
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i
 
 export function normalizeSlug(input: string): string {

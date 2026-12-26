@@ -38,7 +38,7 @@ export interface WorkerRecord {
   model?: { providerID: string; id: string; variant?: string } | null
   attempt: number
   redirects: number
-  status: "starting" | "running" | "finished" | "stopped" | "cancelled" | "replaced"
+  status: "starting" | "running" | "finishing" | "finished" | "stopped" | "cancelled" | "replaced"
   doneFile: string
   handledLine: string | null
   supersededLine: string | null
@@ -49,12 +49,20 @@ export interface WorkerRecord {
   startedAt: number
   completedAt?: number
   lastNotifyError?: string
+  notifyPending?: { attempts: number; nextAt: number; lastError?: string } | null
+}
+
+export interface PendingWake {
+  text: string
+  description: string
+  transition?: string
 }
 
 export interface PrRef {
   number?: number
   url?: string
   repo?: string
+  baseRef?: string
   mergedAt?: number | null
 }
 
@@ -90,6 +98,13 @@ export interface TaskRecord {
   cleanedAt?: number | null
   remainingBranches?: string[]
   holdBranch?: string | null
+  checkoutBlocker?: string[] | null
+  goalId?: string | null
+  retargetPending?: boolean
+  retargetBaseRef?: string | null
+  mergedAt?: number | null
+  mergeCommit?: string | null
+  mergeBaseBranch?: string | null
 }
 
 export interface PrWatch {
@@ -107,6 +122,7 @@ export interface PrWatch {
   lastTickAt?: number | null
   lastError?: string | null
   retryAt?: number | null
+  pendingWake?: PendingWake | null
   createdAt: number
 }
 
@@ -127,6 +143,7 @@ export interface SubscriptionWatch {
   lastFiredAt?: number | null
   lastError?: string | null
   retryAt?: number | null
+  pendingWake?: PendingWake | null
   createdAt: number
 }
 
@@ -138,6 +155,7 @@ export interface ReportWatch {
   ended?: boolean
   retryAt?: number | null
   lastError?: string | null
+  pendingWake?: PendingWake | null
   createdAt: number
 }
 
@@ -170,6 +188,8 @@ export interface ProjectState {
     secrets?: string[]
     createdGitignore: boolean
   } | null
+  pendingInitialCommits?: Record<string, { repo: string; files: string[]; secrets?: string[]; createdGitignore: boolean }>
+  gitError?: string | null
   lastUpdate?: string
   updatedAt: number
 }
@@ -387,9 +407,11 @@ export function renderNotes(state: ProjectState): string {
 
   lines.push("## Open Questions", "")
   const questions = state.tasks.filter((t) => t.awaitingOwner && t.ownerQuestion)
-  if (questions.length === 0) lines.push("_None._")
+  const blockers = state.tasks.filter((t) => t.checkoutBlocker && t.checkoutBlocker.length > 0)
+  if (questions.length === 0 && blockers.length === 0) lines.push("_None._")
   else {
     for (const t of questions) lines.push(`- ${t.id} owner question${t.worker ? ` (${t.worker.name})` : ""}: ${t.ownerQuestion}`)
+    for (const t of blockers) lines.push(`- ${t.id} checkout blocker: ${t.checkoutBlocker!.join(", ")}`)
   }
   lines.push("", "## Decisions", "")
   if (!state.decisions || state.decisions.length === 0) lines.push("_None._")

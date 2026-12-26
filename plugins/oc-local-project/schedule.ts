@@ -134,13 +134,17 @@ function partsFor(t: number, tz?: string): { minute: number; hour: number; day: 
   return { minute: d.getMinutes(), hour: d.getHours(), day: d.getDate(), month: d.getMonth() + 1, dow: d.getDay() }
 }
 
-function cronMatches(spec: CronSpec, p: { minute: number; hour: number; day: number; month: number; dow: number }): boolean {
-  if (!spec.minutes.has(p.minute) || !spec.hours.has(p.hour) || !spec.months.has(p.month)) return false
+function cronDayMatches(spec: CronSpec, p: { day: number; dow: number }): boolean {
   const domOk = spec.doms.has(p.day)
   const dowOk = spec.dows.has(p.dow)
   // Vixie-style: when both day fields are restricted, either may match; if either starts with `*`, both must match.
   if (!spec.domStar && !spec.dowStar) return domOk || dowOk
   return domOk && dowOk
+}
+
+function cronMatches(spec: CronSpec, p: { minute: number; hour: number; day: number; month: number; dow: number }): boolean {
+  if (!spec.minutes.has(p.minute) || !spec.hours.has(p.hour) || !spec.months.has(p.month)) return false
+  return cronDayMatches(spec, p)
 }
 
 function domCanMatch(spec: CronSpec): boolean {
@@ -164,11 +168,41 @@ export function nextCronAfter(expr: string, tz: string | undefined, afterTs: num
   }
   // If day-of-week is a wildcard and the restricted day-of-month/month combination is impossible, stop early.
   if (spec.dowStar && !domCanMatch(spec)) return null
+  const minutes = [...spec.minutes].sort((a, b) => a - b)
+  const hours = [...spec.hours].sort((a, b) => a - b)
   let t = Math.floor(afterTs / 60000) * 60000 + 60000
-  const limit = (366 * 8 + 3) * 24 * 60
-  for (let i = 0; i < limit; i++, t += 60000) {
+  const end = afterTs + (366 * 8 + 3) * 86400000
+  let guard = 0
+  while (t <= end && guard++ < 3_000_000) {
     const p = partsFor(t, tz)
-    if (cronMatches(spec, p)) return t
+    const intoDay = (p.hour * 60 + p.minute) * 60000 + (t % 60000)
+    if (!spec.months.has(p.month) || !cronDayMatches(spec, p)) {
+      // Jump near local midnight at the start of the next day instead of scanning its 1,440 minutes.
+      const delta = 86400000 - intoDay
+      t += Math.max(60000, delta)
+      continue
+    }
+    if (!spec.hours.has(p.hour)) {
+      const nextHour = hours.find((h) => h > p.hour)
+      if (nextHour === undefined) {
+        t += Math.max(60000, 86400000 - intoDay)
+      } else {
+        const delta = (nextHour - p.hour) * 3600000 - p.minute * 60000 - (t % 60000)
+        t += Math.max(60000, delta)
+      }
+      continue
+    }
+    const nextMin = minutes.find((m) => m >= p.minute)
+    if (nextMin === undefined) {
+      t += Math.max(60000, (60 - p.minute) * 60000 - (t % 60000))
+      continue
+    }
+    if (nextMin === p.minute) {
+      if (t > afterTs && cronMatches(spec, p)) return t
+      t += 60000
+      continue
+    }
+    t += (nextMin - p.minute) * 60000
   }
   return null
 }

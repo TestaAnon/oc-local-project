@@ -1,0 +1,635 @@
+import { describe, expect, test, afterAll } from "bun:test"
+import fsp from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { ProjectService, type Caller } from "../service"
+import { nextCronAfter } from "../schedule"
+
+class FakeCtx {
+  public sessions = new Map<string, any>()
+  public created: any[] = []
+  public prompts: any[] = []
+  public synthetics: any[] = []
+  public interrupts: string[] = []
+  public contexts = new Map<string, any[]>()
+  public failPromptFor = new Set<string>()
+  public failCreate = false
+  public syntheticFailure = false
+  private seq = 0
+  public agent = { list: async () => ({ data: [] as any[] }) }
+  session = {
+    get: async ({ sessionID }: any) => {
+      const s = this.sessions.get(sessionID)
+      if (!s) throw new Error("session not found: " + sessionID)
+      return s
+    },
+    create: async (input: any) => {
+      if (this.failCreate) throw new Error("create failed")
+      const id = `ses_r3_${++this.seq}`
+      const info = {
+        id,
+        agent: input.agent,
+        title: input.title,
+        model: input.model,
+        location: input.location ?? { directory: os.tmpdir() },
+        time: { created: Date.now() },
+      }
+      this.sessions.set(id, info)
+      this.created.push({ id, input })
+      return info
+    },
+    prompt: async (input: any) => {
+      if (!this.sessions.has(input.sessionID)) throw new Error("session not found: " + input.sessionID)
+      this.prompts.push(input)
+      if (this.failPromptFor.has(input.sessionID)) throw new Error("prompt failed")
+      return { id: `msg_${this.prompts.length}`, sessionID: input.sessionID, type: "user", delivery: input.delivery ?? "steer" }
+    },
+    synthetic: async (input: any) => {
+      if (this.syntheticFailure) throw new Error("synthetic failed")
+      this.synthetics.push(input)
+      return { id: `syn_${this.synthetics.length}`, sessionID: input.sessionID }
+    },
+    interrupt: async ({ sessionID }: any) => {
+      this.interrupts.push(sessionID)
+      return { interrupted: true }
+    },
+    context: async ({ sessionID }: any) => this.contexts.get(sessionID) ?? [],
+    remove: async ({ sessionID }: any) => {
+      this.sessions.delete(sessionID)
+      return {}
+    },
+  }
+}
+
+async function cmd(cwd: string, args: string[]): Promise<string> {
+  const p = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" })
+  const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()])
+  const code = await p.exited
+  if (code !== 0) throw new Error(`git ${args.join(" ")} failed (${code}): ${err || out}`)
+  return out
+}
+
+const ROOT = path.join(os.tmpdir(), `oc-lp-r3-test-${Date.now()}`)
+let counter = 0
+const tempDirs: string[] = []
+
+async function makeRepo(name: string, files: Record<string, string> = {}, commit = true): Promise<string> {
+  const dir = path.join(ROOT, `${name}-${++counter}`, "repo")
+  await fsp.mkdir(dir, { recursive: true })
+  await cmd(dir, ["init", "-b", "main"])
+  for (const [f, content] of Object.entries(files)) {
+    await fsp.mkdir(path.dirname(path.join(dir, f)), { recursive: true })
+    await fsp.writeFile(path.join(dir, f), content, "utf8")
+  }
+  if (commit) {
+    await cmd(dir, ["config", "user.name", "Test User"])
+    await cmd(dir, ["config", "user.email", "test@example.com"])
+    await cmd(dir, ["add", "-A"])
+    await cmd(dir, ["commit", "--allow-empty", "-m", "initial"])
+  }
+  return dir
+}
+
+async function setup(name: string, opts: { files?: Record<string, string>; commit?: boolean; tasks?: any[] } = {}) {
+  const repo = await makeRepo(name, opts.files ?? {}, opts.commit ?? true)
+  const dataDir = path.join(ROOT, `${name}-data-${++counter}`)
+  const ctx = new FakeCtx()
+  const service = new ProjectService(ctx as any, { dataDir, templatesDir: path.join(import.meta.dir, "..", "templates") })
+  ctx.sessions.set("ses_coord", { id: "ses_coord", location: { directory: repo }, time: { created: Date.now() } })
+  const caller: Caller = { sessionID: "ses_coord", location: repo }
+  const slug = name
+  const created = await service.projectAction(caller, {
+    action: "create",
+    slug,
+    workspace: repo,
+    tasks: opts.tasks ?? [{ title: "Task one", goal: "Do task one", doneBar: "Task one done" }],
+  })
+  return { repo, dataDir, ctx, service, caller, slug, created, store: created.store as string, prefix: created.project?.prefix as string }
+}
+
+async function finish(service: ProjectService, ctx: FakeCtx, slug: string, taskId: string, line: string, report = "Report") {
+  const res = await service.taskAction({ sessionID: "ses_coord", location: "/" }, { slug, action: "get", taskId })
+  const sid = res.task.worker.sessionID as string
+  const doneFile = res.task.worker.doneFile as string
+  await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+  await fsp.writeFile(doneFile, line + "\n", "utf8")
+  ctx.contexts.set(sid, [{ type: "assistant", content: [{ type: "text", text: report }] }])
+  return service.onIdle(sid)
+}
+
+afterAll(async () => {
+  await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => {})
+  for (const d of tempDirs) await fsp.rm(d, { recursive: true, force: true }).catch(() => {})
+})
+
+describe("round 3 audit fixes and features", () => {
+  test("onIdle ignores idle events while background work is outstanding", async () => {
+    const t = await setup("bgidle")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "BGI-1" })
+    const res = await t.service.onIdle(spawn.worker.sessionID, [{ kind: "shell", sessionID: spawn.worker.sessionID, shellID: "sh_1", command: "sleep" }])
+    expect(res.handled).toBe(false)
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "BGI-1" })
+    expect(get.task.worker.status).toBe("running")
+    expect(get.task.worker.pending).toBeNull()
+    expect(t.ctx.synthetics.length).toBe(0)
+    const after = await finish(t.service, t.ctx, t.slug, "BGI-1", "none", "done later")
+    expect(after.handled).toBe(true)
+    expect(after.workerStatus).toBe("finished")
+  })
+
+  test("worker completion notification failure is retried by the outbox sweep", async () => {
+    const t = await setup("notify")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "NOT-1" })
+    t.ctx.syntheticFailure = true
+    const res = await finish(t.service, t.ctx, t.slug, "NOT-1", "none", "finished with failure")
+    expect(res.notified).toBe(false)
+    expect(t.ctx.synthetics.length).toBe(0)
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.notifyPending).toBeTruthy()
+    // Force the lease into the past so the sweep claims it now.
+    state.tasks[0].worker.notifyPending.nextAt = Date.now() - 1
+    await fsp.writeFile(path.join(t.store, "state.json"), JSON.stringify(state, null, 2))
+    t.ctx.syntheticFailure = false
+    const sweep = await t.service.retryPendingNotifications()
+    expect(sweep.sent).toBe(1)
+    expect(t.ctx.synthetics.length).toBe(1)
+    expect(t.ctx.synthetics[0].text).toContain("finished with failure")
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.notifyPending).toBeNull()
+    // A duplicate idle for the already-finished worker is still ignored.
+    const dup = await t.service.onIdle(spawn.worker.sessionID)
+    expect(dup.handled).toBe(false)
+  })
+
+  test("subscription prompt due before expiry is still delivered when its retry crosses expiry", async () => {
+    const t = await setup("expireretry")
+    const sub = await t.service.watchAction(t.caller, {
+      slug: t.slug,
+      action: "add_subscription",
+      label: "prompt-before-expiry",
+      prompt: "PROMPT_MUST_BE_DELIVERED",
+      trigger: { type: "every", every: "1 minute" },
+      expires: "in 65 seconds",
+    })
+    expect(sub.ok).toBe(true)
+    t.ctx.syntheticFailure = true
+    const first = await t.service.fireTimer(t.slug, sub.watch.id, sub.watch.nextDueAt!)
+    expect(first.fired).toBe(false)
+    expect(first.transition).toBe("recurring")
+    const state1 = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const w1 = state1.watches.find((w: any) => w.id === sub.watch.id)
+    expect(w1.pendingWake.text).toContain("PROMPT_MUST_BE_DELIVERED")
+    t.ctx.syntheticFailure = false
+    const retry = await t.service.fireTimer(t.slug, sub.watch.id, w1.retryAt)
+    expect(retry.fired).toBe(true)
+    expect(t.ctx.synthetics[t.ctx.synthetics.length - 1].text).toContain("PROMPT_MUST_BE_DELIVERED")
+    expect(t.ctx.synthetics[t.ctx.synthetics.length - 1].text).not.toContain("expired and ended")
+  })
+
+  test("set_report validates at before touching an existing report timer", async () => {
+    const t = await setup("report")
+    const first = await t.service.watchAction(t.caller, { slug: t.slug, action: "set_report", at: "in 20 minutes", planFile: "docs/plan.md" })
+    expect(first.ok).toBe(true)
+    const bad = await t.service.watchAction(t.caller, { slug: t.slug, action: "set_report", at: "in 2 hourz" })
+    expect(bad.ok).toBe(false)
+    expect(bad.error).toContain("Could not understand the report time")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const reportWatches = state.watches.filter((w: any) => w.kind === "report")
+    expect(reportWatches.length).toBe(1)
+    expect(reportWatches[0].id).toBe(first.watch.id)
+    expect(state.overnight.reportDue).toBe(false)
+  })
+
+  test("watch creation is refused while owner-stop is in effect and add_pr keeps a manual pause", async () => {
+    const t = await setup("stops")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "STO-1" })
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "update", taskId: "STO-1", patch: { pr: 5 } })
+    const prw = await t.service.watchAction(t.caller, { slug: t.slug, action: "add_pr", taskId: "STO-1", pr: 5 })
+    expect(prw.ok).toBe(true)
+    await t.service.watchAction(t.caller, { slug: t.slug, action: "pause", id: prw.watch.id, by: "owner" })
+    const updated = await t.service.watchAction(t.caller, { slug: t.slug, action: "add_pr", taskId: "STO-1", pr: 5, interval: "10 minutes" })
+    expect(updated.ok).toBe(true)
+    expect(updated.watch.paused).toBe("owner")
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "stop" })
+    const refused = await t.service.watchAction(t.caller, { slug: t.slug, action: "add_pr", taskId: "STO-1", pr: 5 })
+    expect(refused.ok).toBe(false)
+    expect(refused.error).toContain("stopped")
+    const refusedSub = await t.service.watchAction(t.caller, { slug: t.slug, action: "add_subscription", label: "x", prompt: "y", trigger: { type: "every", every: "5 minutes" } })
+    expect(refusedSub.ok).toBe(false)
+    const refusedReport = await t.service.watchAction(t.caller, { slug: t.slug, action: "set_report", at: "in 10 minutes" })
+    expect(refusedReport.ok).toBe(false)
+    expect(spawn.ok).toBe(true)
+  })
+
+  test("failed spawn rolls back requested task edits and worker number", async () => {
+    const t = await setup("spawnrb")
+    t.ctx.failCreate = true
+    const failed = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "SPA-1", goal: "CHANGED GOAL", doneBar: "CHANGED BAR" })
+    expect(failed.ok).toBe(false)
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "SPA-1" })
+    expect(get.task.goal).toBe("Do task one")
+    expect(get.task.doneBar).toBe("Task one done")
+    expect(get.task.status).toBe("Queued")
+    expect(get.task.checkout ?? null).toBeNull()
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.nextWorker).toBe(1)
+    t.ctx.failCreate = false
+    const retry = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "SPA-1" })
+    expect(retry.ok).toBe(true)
+    expect(retry.worker.name.startsWith("W-1 ")).toBe(true)
+  })
+
+  test("approved initial commit is persisted even when a later spawn precondition fails", async () => {
+    const repo = await makeRepo("approve", { "README.md": "# existing\n", ".env": "SECRET=1\n" }, false)
+    const dataDir = path.join(ROOT, `approve-data-${++counter}`)
+    const ctx = new FakeCtx()
+    const service = new ProjectService(ctx as any, { dataDir, templatesDir: path.join(import.meta.dir, "..", "templates") })
+    ctx.sessions.set("ses_coord", { id: "ses_coord", location: { directory: repo }, time: { created: Date.now() } })
+    const caller: Caller = { sessionID: "ses_coord", location: repo }
+    const created = await service.projectAction(caller, {
+      action: "create",
+      slug: "approve",
+      workspace: repo,
+      tasks: [{ title: "Approval task", goal: "x", doneBar: "x" }],
+    })
+    expect(created.needsInitialCommitApproval).toBe(true)
+    expect(created.files).toContain("README.md")
+    expect(created.secrets).toContain(".env")
+    const failed = await service.workerAction(caller, { slug: "approve", action: "spawn", taskId: "APP-1", approveInitialCommit: true, startPr: 999999 })
+    expect(failed.ok).toBe(false)
+    const log = await cmd(repo, ["log", "--oneline", "-1"])
+    expect(log).toContain("Initial commit")
+    const state = JSON.parse(await fsp.readFile(path.join(created.store as string, "state.json"), "utf8"))
+    expect(state.pendingInitialCommit).toBeNull()
+    expect(state.pendingInitialCommits ?? {}).toEqual({})
+  })
+
+  test("replacement removes the previous worker's done file even when it was never handled", async () => {
+    const t = await setup("repl")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "REP-1" })
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", "REP-1")
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "stale-old-line\n", "utf8")
+    const replaced = await t.service.workerAction(t.caller, { slug: t.slug, action: "replace", taskId: "REP-1", message: "fresh start" })
+    expect(replaced.ok).toBe(true)
+    expect(replaced.replaced).toBe(true)
+    expect(await fsp.stat(doneFile).then(() => true).catch(() => false)).toBe(false)
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "REP-1" })
+    expect(get.task.worker.handledLine).toBeNull()
+    expect(get.task.worker.supersededLine).toBe("stale-old-line")
+    expect(get.task.worker.sessionID).not.toBe(spawn.worker.sessionID)
+  })
+
+  test("manual pause with by archive is owner-intent and survives archive/unarchive", async () => {
+    const t = await setup("manualpause")
+    const sub = await t.service.watchAction(t.caller, {
+      slug: t.slug,
+      action: "add_subscription",
+      label: "keep-paused",
+      prompt: "p",
+      trigger: { type: "every", every: "5 minutes" },
+    })
+    const paused = await t.service.watchAction(t.caller, { slug: t.slug, action: "pause", id: sub.watch.id, by: "archive" })
+    expect(paused.ok).toBe(true)
+    expect(paused.watch.paused).toBe("owner")
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "archive" })
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "unarchive" })
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const w = state.watches.find((x: any) => x.id === sub.watch.id)
+    expect(w.paused).toBe("owner")
+  })
+
+  test("cleanup clears a finished shared task's checkout and removes a worktree whose form changed", async () => {
+    const t = await setup("cleanup2", { tasks: [{ title: "Shared task", goal: "s", doneBar: "s", form: "shared" }] })
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "CLE-1" })
+    await finish(t.service, t.ctx, t.slug, "CLE-1", "none", "shared done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "CLE-1", status: "For Review" })
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "CLE-1", status: "Done" })
+    const cleaned = await t.service.cleanupAction(t.caller, { slug: t.slug })
+    expect(cleaned.ok).toBe(true)
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].checkout).toBeNull()
+    const notes = await fsp.readFile(path.join(t.store, "notes.md"), "utf8")
+    const watchingSection = notes.split("## Watching")[1]?.split("## Open Questions")[0] ?? ""
+    expect(watchingSection).not.toContain("task: CLE-1")
+
+    const t2 = await setup("cleanup3", { tasks: [{ title: "Worktree task", goal: "w", doneBar: "w" }] })
+    const spawn = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: "CLE-1" })
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "update", taskId: "CLE-1", patch: { form: "shared" } })
+    await finish(t2.service, t2.ctx, t2.slug, "CLE-1", "none", "done")
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "set_status", taskId: "CLE-1", status: "For Review" })
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "set_status", taskId: "CLE-1", status: "Done" })
+    const cleaned2 = await t2.service.cleanupAction(t2.caller, { slug: t2.slug })
+    expect(cleaned2.removedWorktrees.some((x: any) => x.taskId === "CLE-1")).toBe(true)
+    expect(await fsp.stat(spawn.checkout).then(() => true).catch(() => false)).toBe(false)
+  })
+
+  test("legacy import keeps handled 'none', parses colon decisions, and rewrites a renamed store binding", async () => {
+    const repo = await makeRepo("legacy3")
+    const dataDir = path.join(ROOT, `legacy3-data-${++counter}`)
+    const storeDir = path.join(dataDir, "local-projects", "my project")
+    await fsp.mkdir(path.join(storeDir, "principles"), { recursive: true })
+    await fsp.writeFile(path.join(storeDir, "preferences.md"), "# old\n- old rule\n", "utf8")
+    await fsp.writeFile(
+      path.join(storeDir, "project.json"),
+      JSON.stringify({ name: "my project", slug: "my project", prefix: "MYP", workspace: repo, extraWorkspaces: [], archived: false, nextId: 2, nextWorker: 2, created: "2026-01-01" }),
+      "utf8",
+    )
+    await fsp.writeFile(
+      path.join(storeDir, "notes.md"),
+      [
+        "# my project",
+        "## For Review",
+        "- MYP-1 Legacy task — worker: W-1 MYP-1 legacy `ses_legacy_1` — form: worktree — checkout: " + path.join(repo, ".opencode", "worktrees", "MYP-1") + " — pr: none — doc:",
+        "## In Progress",
+        "## Queued",
+        "## Done",
+        "## Canceled",
+        "## Watching",
+        "Task Watching rows:",
+        "- task: MYP-1 — repo: " + repo.replace(/\\/g, "/") + " — shared branch: main — form: worktree — attempt: 1 — redirects: 0 — worker owner: ses_old — coordinator: ses_old — done file: " + path.join(repo, ".opencode", "local-project-done", "MYP-1").replace(/\\/g, "/") + " — handled: none — superseded: none",
+        "## Open Questions",
+        "## Decisions",
+        "- 2026-01-02: chose the legacy path",
+      ].join("\n"),
+      "utf8",
+    )
+    await fsp.writeFile(path.join(storeDir, "handoff.md"), "# Handoff\n## Workers\n| Worker | Name | Session id | Task | Status |\n| --- | --- | --- | --- | --- |\n| W-1 | MYP-1 legacy | ses_legacy_1 | MYP-1 | finished |\n## Waiting on the owner\nNone.\n", "utf8")
+    // Old binding names the pre-rename store directory.
+    await fsp.mkdir(path.join(repo, ".opencode"), { recursive: true })
+    await fsp.writeFile(
+      path.join(repo, ".opencode", "oc-local-project.md"),
+      `# Local project coordinator\nThis workspace is bound to the local project **my project** (\`my project\`).\n\n- Store: \`${storeDir.replace(/\\/g, "/")}\`\n- Slug: \`my project\`\n`,
+      "utf8",
+    )
+    const ctx = new FakeCtx()
+    const service = new ProjectService(ctx as any, { dataDir, templatesDir: path.join(import.meta.dir, "..", "templates") })
+    ctx.sessions.set("ses_coord", { id: "ses_coord", location: { directory: repo }, time: { created: Date.now() } })
+    const caller: Caller = { sessionID: "ses_coord", location: repo }
+    const imported = await service.projectAction(caller, { action: "import", slug: "my project" })
+    expect(imported.ok).toBe(true)
+    const finalDir = path.join(dataDir, "local-projects", "my-project")
+    const state = JSON.parse(await fsp.readFile(path.join(finalDir, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.handledLine).toBe("none")
+    expect(state.tasks[0].worker.supersededLine).toBe("none")
+    expect(state.decisions[0].text).toBe("chose the legacy path")
+    expect(new Date(state.decisions[0].at).toISOString().slice(0, 10)).toBe("2026-01-02")
+    const binding = await fsp.readFile(path.join(repo, ".opencode", "oc-local-project.md"), "utf8")
+    expect(binding).toContain("Store:")
+    expect(binding).toContain("my-project")
+    expect(binding).not.toContain("local-projects/my project")
+    expect(imported.bindings.every((b: any) => b.written)).toBe(true)
+  })
+
+  test("workspace relocation moves a store with a missing workspace on an owner turn", async () => {
+    const t = await setup("reloc")
+    const newWs = path.join(ROOT, `reloc-new-${++counter}`)
+    tempDirs.push(newWs)
+    await fsp.rm(t.repo, { recursive: true, force: true })
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "status" })
+    expect(attached.project.workspace).toBe(t.repo.replace(/\\/g, "/"))
+    const moved = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: newWs })
+    expect(moved.ok).toBe(true)
+    expect(moved.relocation).toBeTruthy()
+    expect(moved.relocation.ok).toBe(true)
+    expect(moved.relocation.to).toBe(newWs.replace(/\\/g, "/"))
+    expect(moved.project.workspace).toBe(newWs.replace(/\\/g, "/"))
+    expect(await fsp.stat(path.join(newWs, ".opencode", "oc-local-project.md")).then(() => true).catch(() => false)).toBe(true)
+    expect(await fsp.stat(path.join(newWs, ".git")).then(() => true).catch(() => false)).toBe(true)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.workspace).toBe(newWs.replace(/\\/g, "/"))
+    expect(state.tasks[0].repo).toBe(newWs.replace(/\\/g, "/"))
+    const wake = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: true })
+    expect(wake.relocation).toBeUndefined()
+  })
+
+  test("checkout blocker and hold branch flow: dirty shared checkout blocks, clean turn holds, spawn reuses, Done releases", async () => {
+    const t = await setup("holdflow")
+    // Put coord/HOL-1 into the shared checkout and make it dirty.
+    await cmd(t.repo, ["switch", "-c", "coord/HOL-1"])
+    await fsp.writeFile(path.join(t.repo, "dirty.txt"), "dirty\n", "utf8")
+    const blocked = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "HOL-1" })
+    expect(blocked.ok).toBe(false)
+    expect(blocked.code).toBe("checkout_blocked")
+    expect(blocked.paths).toContain("dirty.txt")
+    let get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "HOL-1" })
+    expect(get.task.status).toBe("Queued")
+    expect(get.task.checkoutBlocker).toContain("dirty.txt")
+    // Clean the shared checkout; an owner turn creates the hold branch.
+    await fsp.rm(path.join(t.repo, "dirty.txt"))
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    expect(attached.checkoutRecovery.some((r: any) => r.taskId === "HOL-1" && r.action === "hold-created")).toBe(true)
+    get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "HOL-1" })
+    expect(get.task.holdBranch).toBe("hold/HOL-1")
+    expect((await cmd(t.repo, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("hold/HOL-1")
+    const spawned = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "HOL-1" })
+    expect(spawned.ok).toBe(true)
+    expect(spawned.checkout).toContain(".opencode/worktrees/HOL-1")
+    await finish(t.service, t.ctx, t.slug, "HOL-1", "none", "done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "HOL-1", status: "For Review" })
+    const done = await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "HOL-1", status: "Done" })
+    expect(done.ok).toBe(true)
+    expect((await cmd(t.repo, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()).toBe("main")
+    get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "HOL-1" })
+    expect(get.task.holdBranch).toBeNull()
+  })
+
+  test("local merge merges a For Review worktree branch into the shared checkout and marks children for retargeting", async () => {
+    const t = await setup("localmerge", {
+      tasks: [
+        { title: "Parent local", goal: "p", doneBar: "p" },
+        { title: "Child local", goal: "c", doneBar: "c", parentId: "LOC-1" },
+      ],
+    })
+    const parent = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "LOC-1" })
+    expect(parent.ok).toBe(true)
+    await fsp.writeFile(path.join(parent.checkout, "parent.txt"), "from parent\n", "utf8")
+    await cmd(parent.checkout, ["add", "parent.txt"])
+    await cmd(parent.checkout, ["commit", "-m", "LOC-1: add parent.txt"])
+    await finish(t.service, t.ctx, t.slug, "LOC-1", "none", "parent done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "LOC-1", status: "For Review" })
+    const merged = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId: "LOC-1" })
+    expect(merged.ok).toBe(true)
+    expect(merged.merged).toBe(true)
+    expect(merged.baseBranch).toBe("main")
+    expect((await fsp.readFile(path.join(t.repo, "parent.txt"), "utf8")).trim()).toBe("from parent")
+    expect(merged.childrenMarkedForRetarget).toContain("LOC-2")
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks.find((x: any) => x.id === "LOC-2").retargetPending).toBe(true)
+    expect(state.tasks.find((x: any) => x.id === "LOC-1").mergedAt).toBeGreaterThan(0)
+    // Steer the child: the prompt carries the retarget instructions and the flag clears.
+    const child = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "LOC-2" })
+    expect(child.ok).toBe(true)
+    const steered = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId: "LOC-2", message: "Continue after the parent merged." })
+    expect(steered.ok).toBe(true)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Parent pull request merged")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("main")
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks.find((x: any) => x.id === "LOC-2").retargetPending).toBe(false)
+    // A conflict is returned without changing state.
+    const t2 = await setup("localmerge2", { tasks: [{ title: "Conflict", goal: "x", doneBar: "x" }] })
+    const sp = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: "LOC-1" })
+    await fsp.writeFile(path.join(sp.checkout, "README.md"), "branch version\n", "utf8")
+    await cmd(sp.checkout, ["add", "README.md"])
+    await cmd(sp.checkout, ["commit", "-m", "LOC-1: change readme"])
+    await fsp.writeFile(path.join(t2.repo, "README.md"), "main version\n", "utf8")
+    await cmd(t2.repo, ["add", "README.md"])
+    await cmd(t2.repo, ["commit", "-m", "main change"])
+    await finish(t2.service, t2.ctx, t2.slug, "LOC-1", "none", "done")
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "set_status", taskId: "LOC-1", status: "For Review" })
+    const conflict = await t2.service.prAction(t2.caller, { slug: t2.slug, action: "merge_local", taskId: "LOC-1" })
+    expect(conflict.ok).toBe(false)
+    expect(conflict.conflict).toBe(true)
+    const st2 = JSON.parse(await fsp.readFile(path.join(t2.store, "state.json"), "utf8"))
+    expect(st2.tasks[0].mergedAt ?? null).toBeNull()
+  })
+
+  test("join kickoff lists slice branches and attach reports joinReady groups", async () => {
+    const t = await setup("joins", {
+      tasks: [
+        { title: "Slice A", goal: "a", doneBar: "a", goalId: "g1" },
+        { title: "Slice B", goal: "b", doneBar: "b", goalId: "g1" },
+      ],
+    })
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "JOI-1" })
+    await finish(t.service, t.ctx, t.slug, "JOI-1", "none", "a done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "JOI-1", status: "For Review" })
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "JOI-2" })
+    await finish(t.service, t.ctx, t.slug, "JOI-2", "none", "b done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "JOI-2", status: "For Review" })
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    expect(attached.joinReady.some((j: any) => j.goalId === "g1" && j.sliceIds.join(",") === "JOI-1,JOI-2")).toBe(true)
+    const joinTask = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Join", goal: "join both", doneBar: "combined", joins: ["JOI-1", "JOI-2"], goalId: "g1" }],
+    })
+    expect(joinTask.ok).toBe(true)
+    const spawned = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "JOI-3" })
+    expect(spawned.ok).toBe(true)
+    const kickoff = t.ctx.prompts[t.ctx.prompts.length - 1].text
+    expect(kickoff).toContain("Joining task:")
+    expect(kickoff).toContain("JOI-1")
+    expect(kickoff).toContain("coord/JOI-1")
+    expect(kickoff).toContain("coord/JOI-2")
+    expect(kickoff).toContain("git merge")
+    const attached2 = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    expect(attached2.joinReady.some((j: any) => j.goalId === "g1")).toBe(false)
+  })
+
+  test("user preferences are surfaced, non-git extra workspaces are queued, and archive_done moves eligible rows", async () => {
+    const t = await setup("misc")
+    await fsp.mkdir(path.join(t.dataDir, "local-projects", "_user"), { recursive: true })
+    await fsp.writeFile(path.join(t.dataDir, "local-projects", "_user", "preferences.md"), "# Personal\n- Always run tests before saying done.\n", "utf8")
+    const status = await t.service.projectAction(t.caller, { slug: t.slug, action: "status" })
+    expect(status.userPreferences.exists).toBe(true)
+    expect(status.userPreferences.lines).toContain("- Always run tests before saying done.")
+    const extra = path.join(ROOT, `nongit-${++counter}`)
+    await fsp.mkdir(extra, { recursive: true })
+    const added = await t.service.projectAction(t.caller, { slug: t.slug, action: "add_workspace", path: extra })
+    expect(added.ok).toBe(true)
+    expect(added.gitCheckout).toBe(false)
+    const created = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Extra not git", goal: "x", doneBar: "x", repo: extra }],
+    })
+    expect(created.ok).toBe(true)
+    const noSpawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "MIS-2" })
+    expect(noSpawn.ok).toBe(false)
+    expect(noSpawn.code).toBe("repo_not_git_checkout")
+    // Archive a completed, cleaned Done row.
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "MIS-1" })
+    await finish(t.service, t.ctx, t.slug, "MIS-1", "none", "done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "MIS-1", status: "For Review" })
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "MIS-1", status: "Done" })
+    await t.service.cleanupAction(t.caller, { slug: t.slug })
+    const archived = await t.service.taskAction(t.caller, { slug: t.slug, action: "archive_done" })
+    expect(archived.ok).toBe(true)
+    expect(archived.moved).toContain("MIS-1")
+    expect(await fsp.readFile(path.join(t.store, "archived.md"), "utf8")).toContain("MIS-1")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks.some((x: any) => x.id === "MIS-1")).toBe(false)
+    void spawn
+  })
+
+  test("ambiguous project names are rejected instead of silently picking one", async () => {
+    const t = await setup("ambig")
+    // Another project whose name matches this project's slug.
+    const repo2 = await makeRepo("ambig2")
+    const ctx2 = new FakeCtx()
+    const svc2 = new ProjectService(ctx2 as any, { dataDir: t.dataDir, templatesDir: path.join(import.meta.dir, "..", "templates") })
+    ctx2.sessions.set("ses_coord2", { id: "ses_coord2", location: { directory: repo2 }, time: { created: Date.now() } })
+    const other = await svc2.projectAction({ sessionID: "ses_coord2", location: repo2 }, { action: "create", slug: "other", workspace: repo2 })
+    expect(other.ok).toBe(true)
+    // Rename other project's display name to "ambig" so both slug "ambig" and name "ambig" match.
+    const statePath = path.join(t.dataDir, "local-projects", "other", "state.json")
+    const st = JSON.parse(await fsp.readFile(statePath, "utf8"))
+    st.name = "ambig"
+    await fsp.writeFile(statePath, JSON.stringify(st, null, 2))
+    let ambiguousError = ""
+    try {
+      const result = await t.service.projectAction(t.caller, { action: "status", slug: "ambig" })
+      if (result && result.ok === false) ambiguousError = String(result.error)
+    } catch (err: any) {
+      ambiguousError = String(err?.message ?? err)
+    }
+    expect(ambiguousError).toContain("Several local projects match")
+  })
+
+  test("cron leap-day search with an IANA time zone is correct and fast", () => {
+    const start = Date.UTC(2026, 11, 26, 0, 0)
+    const t0 = Date.now()
+    const next = nextCronAfter("0 0 29 2 *", "America/New_York", start)
+    const elapsed = Date.now() - t0
+    // 2028-02-29 00:00 America/New_York is 05:00 UTC (EST).
+    expect(next).toBe(Date.UTC(2028, 1, 29, 5, 0))
+    expect(elapsed).toBeLessThan(1500)
+    const weekday = nextCronAfter("0 9 * * 1-5", "America/New_York", start)
+    expect(new Date(weekday!).getUTCHours()).toBe(14)
+    // 2026-12-26 is a Saturday; the next weekday at 09:00 EST (14:00 UTC) is Monday 2026-12-28.
+    expect(weekday).toBe(Date.UTC(2026, 11, 28, 14, 0))
+  })
+
+  test("an early idle on a freshly starting worker reschedules instead of declaring no done line", async () => {
+    const t = await setup("earlyidle")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "EAR-1" })
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    state.tasks[0].worker.status = "starting"
+    state.tasks[0].worker.startedAt = Date.now()
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const early = await t.service.onIdle(spawn.worker.sessionID)
+    expect(early.handled).toBe(false)
+    expect(early.reschedule).toBe(true)
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "EAR-1" })
+    expect(get.task.worker.status).toBe("starting")
+    expect(t.ctx.synthetics.length).toBe(0)
+  })
+
+  test("attach reconciles an idle worker whose finish wake was missed and reports unhandled done lines", async () => {
+    const t = await setup("reconcile")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "REC-1" })
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", "REC-1")
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    // While the worker session is still busy the attach result surfaces the unhandled line without consuming it.
+    const busy = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    const busyTask = busy.tasks.find((x: any) => x.id === "REC-1")
+    expect(busyTask.unhandledDoneLine).toBe("none")
+    expect(busy.reconciled).toBeUndefined()
+    // Once the session is recorded idle, attach runs the finish path and wakes the coordinator.
+    t.ctx.sessions.set(spawn.worker.sessionID, {
+      id: spawn.worker.sessionID,
+      location: { directory: t.repo },
+      time: { created: Date.now() - 1000, busy: Date.now() - 500, idle: Date.now() - 100 },
+      outcome: "succeeded",
+    })
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    expect(attached.reconciled.some((r: any) => r.taskId === "REC-1" && r.workerStatus === "finished")).toBe(true)
+    expect(t.ctx.synthetics.some((s: any) => s.text.includes("worker W-1 REC-1") && s.text.includes("finished"))).toBe(true)
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "REC-1" })
+    expect(get.task.worker.status).toBe("finished")
+    expect(get.task.worker.pending.line).toBe("none")
+  })
+})

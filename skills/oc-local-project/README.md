@@ -35,10 +35,10 @@ The plugin's tools are gated by the `oc_lp` permission and are intended for the 
 | Tool | Purpose |
 | --- | --- |
 | `oc_lp_project` | Create/list/attach projects, read-only `status`, `import` a legacy prose store, archive/unarchive, owner stop/continue, add/remove extra workspaces, write bindings. |
-| `oc_lp_task` | Queue, inspect, and update tasks; accept, cancel, answer owner questions, record decisions. |
+| `oc_lp_task` | Queue, inspect, and update tasks; accept, cancel, answer owner questions, record decisions, archive eligible Done rows to `archived.md`. |
 | `oc_lp_worker` | Spawn a worker into a worktree, steer/resume/answer it, or replace it after two redirects; handles attempt tokens, reports, and rollback. |
 | `oc_lp_watch` | Local timers for keep-ready PR watches, subscriptions, and overnight report time. |
-| `oc_lp_pr` | PR readiness check (merge tree, CI vs base, review-thread replies, conflict/issue redirects) and guarded merge. |
+| `oc_lp_pr` | PR readiness check (merge tree, CI vs base including external checks, review-thread replies, conflict/issue redirects), guarded PR merge with merge-queue confirmation, and local branch merge without a PR. |
 | `oc_lp_cleanup` | Remove finished worktrees/branches, prune missing registrations, report/remove stale directories, and remove dead extra workspaces. |
 
 Key differences from a prose-only port:

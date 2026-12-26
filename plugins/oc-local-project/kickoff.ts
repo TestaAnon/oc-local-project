@@ -74,7 +74,26 @@ export async function buildKickoff(input: {
   lines.push(`- Store docs: ${toPosix(path.join(storeDir, "docs"))}/`)
   lines.push(`- Store internal: ${toPosix(path.join(storeDir, "internal"))}/`)
   if (task.pr?.number) lines.push(`- Pull request: #${task.pr.number}${task.pr.url ? ` (${task.pr.url})` : ""}`)
+  if (task.parentId) lines.push(`- Parent task: ${task.parentId}${task.retargetPending ? " (its pull request merged; retarget this task to the base branch as the follow-up instructions say)" : ""}`)
   lines.push("")
+  if (task.joins && task.joins.length > 0) {
+    lines.push("Joining task:")
+    lines.push(`This task joins these slice tasks: ${task.joins.join(", ")}.`)
+    for (const id of task.joins) {
+      const slice = state.tasks.find((t) => t.id === id)
+      if (!slice) {
+        lines.push(`- ${id}: slice task was not found in the store; look for its coord/${id} branch in ${task.repo}.`)
+        continue
+      }
+      const sliceBranch = slice.form === "worktree" ? slice.branch || `coord/${slice.id}` : slice.sharedBranch || slice.branch || "the shared checkout branch"
+      const where = slice.checkout ? ` at ${slice.checkout}` : ""
+      lines.push(`- ${slice.id} (${slice.title}): branch \`${sliceBranch}\`${where}; status ${slice.status}`)
+    }
+    lines.push(
+      "Merge each slice branch into your own branch (for example `git merge --no-edit <branch>` for each slice), resolve conflicts on your own branch, run the combined flow, checks, and tests the slices were meant to pass together, and fix any breakage on your own branch. You may consult the slice checkouts for context. Do not open a pull request unless the kickoff says so, and do not merge into the shared checkout.",
+    )
+    lines.push("")
+  }
   lines.push("Workers rules:")
   lines.push(workersText)
   lines.push("")

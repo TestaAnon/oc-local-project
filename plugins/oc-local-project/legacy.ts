@@ -22,6 +22,13 @@ function clean(value: string | undefined | null): string | null {
   return s
 }
 
+function cleanDoneLine(value: string | undefined | null): string | null {
+  if (value === undefined || value === null) return null
+  const s = String(value).trim()
+  if (!s || s === "—" || s === "?" || s === "-") return null
+  return s
+}
+
 function splitSegments(text: string): string[] {
   return text.split(/\s+—\s+/)
 }
@@ -70,7 +77,9 @@ function parseTaskRows(notes: string): { tasks: TaskRecord[]; watching: Map<stri
         for (const seg of segs.slice(1)) {
           const m = /^([A-Za-z][A-Za-z ]*?):\s*(.*)$/.exec(seg)
           if (!m) continue
-          fields[m[1].trim().toLowerCase().replace(/\s+/g, " ")] = clean(m[2])
+          const key = m[1].trim().toLowerCase().replace(/\s+/g, " ")
+          // Done lines may legitimately be the literal word `none`; keep those raw.
+          fields[key] = key === "handled" || key === "superseded" ? m[2].trim() : clean(m[2])
         }
         watching.set(taskId, fields)
         const watcher = clean(fields["watcher"] ?? null)
@@ -201,7 +210,7 @@ function parseHandoff(handoff: string): { workerStatus: Map<string, string>; awa
     }
     if (section === "decisions" && line.startsWith("- ")) {
       const body = line.slice(2).trim()
-      const dm = /^(\d{4}-\d{2}-\d{2})\s*[—?-]\s*(.*)$/.exec(body)
+      const dm = /^(\d{4}-\d{2}-\d{2})\s*(?:—|\?|-|:)\s*(.*)$/.exec(body)
       if (dm) {
         const parsed = Date.parse(dm[1])
         decisions.push({ at: Number.isFinite(parsed) ? parsed : Date.now(), text: dm[2].trim() })
@@ -227,7 +236,7 @@ function parseNotesDecisions(notes: string): { at: number; text: string }[] {
     }
     if (section !== "decisions" || !line.startsWith("- ")) continue
     const body = line.slice(2).trim()
-    const dm = /^(\d{4}-\d{2}-\d{2})\s*[—?-]\s*(.*)$/.exec(body)
+    const dm = /^(\d{4}-\d{2}-\d{2})\s*(?:—|\?|-|:)\s*(.*)$/.exec(body)
     if (dm) {
       const parsed = Date.parse(dm[1])
       out.push({ at: Number.isFinite(parsed) ? parsed : Date.now(), text: dm[2].trim() })
@@ -345,8 +354,8 @@ export async function parseLegacyStore(storeDir: string, now = Date.now()): Prom
     if (workerName || workerSessionID) {
       const attempt = Number(wfields["attempt"])
       const redirects = Number(wfields["redirects"])
-      const handled = clean(wfields["handled"] ?? null)
-      const superseded = clean(wfields["superseded"] ?? null)
+      const handled = cleanDoneLine(wfields["handled"] ?? null)
+      const superseded = cleanDoneLine(wfields["superseded"] ?? null)
       const handoffStatus = handoffInfo.workerStatus.get(task.id)?.toLowerCase() ?? ""
       let status: WorkerRecord["status"]
       if (task.status === "Done") status = "finished"

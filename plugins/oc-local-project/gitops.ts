@@ -425,8 +425,42 @@ export async function switchBranch(repo: string, branch: string): Promise<{ ok: 
   return { ok: false, message: r.stderr || r.stdout || r.error }
 }
 
-export async function fetchRef(repo: string, refspec: string): Promise<CmdResult> {
-  return git(repo, ["fetch", "origin", refspec], { timeoutMs: 120000 })
+export async function fetchRef(repo: string, refspec: string, remote = "origin"): Promise<CmdResult> {
+  return git(repo, ["fetch", remote, refspec], { timeoutMs: 120000 })
+}
+
+function githubSlugFromUrl(url: string): string | null {
+  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url ?? "").trim())
+  return m ? `${m[1]}/${m[2]}` : null
+}
+
+/** Pick the local remote whose GitHub owner/name matches the repository gh resolves (upstream beats origin, etc.). */
+export async function resolveRemoteForOwner(repo: string, nameWithOwner: string): Promise<string | null> {
+  const target = String(nameWithOwner ?? "").trim().toLowerCase()
+  if (!target) return null
+  const list = await git(repo, ["remote"])
+  if (!list.ok) return null
+  const names = list.stdout
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  let nonGitHubOrigin: string | null = null
+  let sawGitHubRemote = false
+  for (const name of names) {
+    const urlRes = await git(repo, ["remote", "get-url", name])
+    if (!urlRes.ok) continue
+    const url = urlRes.stdout.trim()
+    const slug = githubSlugFromUrl(url)
+    if (slug) {
+      sawGitHubRemote = true
+      if (slug.toLowerCase() === target) return name
+    } else if (name === "origin") {
+      nonGitHubOrigin = url
+    }
+  }
+  // Local-filesystem remotes (tests, mirrors) are acceptable when no GitHub remote is configured.
+  if (!sawGitHubRemote && nonGitHubOrigin) return "origin"
+  return null
 }
 
 export function isHoldBranch(branch: string): boolean {

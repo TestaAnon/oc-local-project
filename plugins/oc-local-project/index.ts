@@ -55,6 +55,9 @@ const baseProperties: Record<string, any> = {
   replace: { type: "boolean" },
   joins: { type: "array", items: { type: "string" } },
   parentId: { type: "string" },
+  goalId: { type: "string" },
+  newWorkspace: { type: "string" },
+  taskIds: { type: "array", items: { type: "string" } },
   doc: { type: "string" },
   method: { type: "string", enum: ["merge", "squash", "rebase"] },
   baseBranch: { type: "string" },
@@ -79,8 +82,12 @@ export default Plugin.define({
     const timers = new Map<string, { dueAt: number; handle: any }>()
     let syncBusy = false
     let syncAgain = false
+    let disposed = false
+    let pendingSyncHandle: any = null
+    let periodicHandle: any = null
 
     async function syncTimers(): Promise<void> {
+      if (disposed) return
       if (syncBusy) {
         syncAgain = true
         return
@@ -89,7 +96,9 @@ export default Plugin.define({
       try {
         do {
           syncAgain = false
+          if (disposed) return
           const upcoming = await service.upcomingWatches()
+          if (disposed) return
           const want = new Map<string, { slug: string; id: string; kind: string; dueAt: number }>()
           for (const u of upcoming) want.set(`${u.slug}:${u.id}`, u)
           for (const [key, existing] of [...timers.entries()]) {
@@ -100,6 +109,7 @@ export default Plugin.define({
             }
           }
           for (const [key, w] of want.entries()) {
+            if (disposed) return
             const existing = timers.get(key)
             if (existing && existing.dueAt === w.dueAt) continue
             if (existing) clearTimeout(existing.handle)
@@ -107,6 +117,7 @@ export default Plugin.define({
             const capped = Math.min(delay, 2_000_000_000)
             const handle = setTimeout(async () => {
               timers.delete(key)
+              if (disposed) return
               try {
                 if (Date.now() + 1000 < w.dueAt) {
                   await syncTimers()
@@ -116,6 +127,7 @@ export default Plugin.define({
               } catch (err) {
                 console.error("[oc-local-project] timer error:", err)
               }
+              if (disposed) return
               try {
                 await syncTimers()
               } catch (err) {
@@ -124,30 +136,79 @@ export default Plugin.define({
             }, capped)
             timers.set(key, { dueAt: w.dueAt, handle })
           }
-        } while (syncAgain)
+        } while (syncAgain && !disposed)
       } catch (err) {
         console.error("[oc-local-project] timer sync error:", err)
       } finally {
         syncBusy = false
-        if (syncAgain) {
+        if (syncAgain && !disposed) {
           syncAgain = false
-          setTimeout(() => {
+          pendingSyncHandle = setTimeout(() => {
+            pendingSyncHandle = null
             void syncTimers()
           }, 25)
+          ;(pendingSyncHandle as any).unref?.()
         }
       }
     }
 
-    await ctx.session.hook("experimental.idle", async (input: any) => {
+    async function periodicSweep(): Promise<void> {
+      if (disposed) return
       try {
-        const sid = input?.sessionID
-        if (typeof sid === "string" && sid) await service.onIdle(sid)
+        await service.retryPendingNotifications()
       } catch (err) {
+        console.error("[oc-local-project] notification retry error:", err)
+      }
+      if (disposed) return
+      // Re-scan so watches added by another OpenCode location/window are picked up even when this instance
+      // has no local event, and missed timers are re-armed promptly.
+      await syncTimers()
+    }
+
+    const idleRetries = new Map<string, { attempts: number; timer: any }>()
+    const runIdle = async (sid: string, background?: any[], attempt = 0): Promise<void> => {
+      if (disposed) return
+      try {
+        const outcome: any = await service.onIdle(sid, background)
+        if (outcome?.reschedule && attempt < 4) {
+          const prev = idleRetries.get(sid)
+          if (prev?.timer) clearTimeout(prev.timer)
+          const timer = setTimeout(() => {
+            void runIdle(sid, undefined, attempt + 1)
+          }, 2000 * (attempt + 1))
+          ;(timer as any).unref?.()
+          idleRetries.set(sid, { attempts: attempt + 1, timer })
+        } else {
+          idleRetries.delete(sid)
+        }
+      } catch (err: any) {
+        const message = String(err?.message ?? err)
         console.error("[oc-local-project] idle hook error:", err)
+        if (/timed out waiting for lock/i.test(message) && attempt < 8) {
+          const prev = idleRetries.get(sid)
+          if (prev?.timer) clearTimeout(prev.timer)
+          const delay = Math.min(30_000, 3000 * (attempt + 1))
+          const timer = setTimeout(() => {
+            void runIdle(sid, undefined, attempt + 1)
+          }, delay)
+          ;(timer as any).unref?.()
+          idleRetries.set(sid, { attempts: attempt + 1, timer })
+        }
       }
       try {
-        await syncTimers()
+        if (!disposed) await syncTimers()
       } catch {}
+    }
+
+    await ctx.session.hook("experimental.idle", async (input: any) => {
+      if (disposed) return
+      const sid = input?.sessionID
+      if (typeof sid === "string" && sid) await runIdle(sid, Array.isArray(input?.background) ? input.background : [], 0)
+      else {
+        try {
+          if (!disposed) await syncTimers()
+        } catch {}
+      }
     })
 
     const wrap =
@@ -158,7 +219,7 @@ export default Plugin.define({
           const fallback = ctx.location?.directory
           const caller = await service.resolveCaller(sid, fallback)
           const result = await fn(caller, args ?? {})
-          await syncTimers()
+          if (!disposed) await syncTimers()
           return { content: JSON.stringify(result, null, 2) }
         } catch (err: any) {
           return { content: JSON.stringify({ ok: false, error: String(err?.message ?? err) }, null, 2) }
@@ -169,7 +230,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?}], gitName?, gitEmail?, initGit?); attach (slug?, wake?: boolean) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, preserving preferences and backing up old notes/handoff; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace / remove_workspace (path); write_bindings (slug?). The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
+          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?, parentId?, goalId?}], gitName?, gitEmail?, initGit?) persists the store and Queued tasks before git identity checks, so a git failure leaves the project in place with a warning; attach (slug?, wake?: boolean, newWorkspace?) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; on an owner turn it records this session as coordinator, relocates a store whose workspace is home/missing/foreign to a new folder (or newWorkspace), recovers checkout blockers/hold branches, returns checkoutBlockers, holdBranch, unhandledDoneLine, joinReady, userPreferences, pendingInitialCommits, and reconciles workers that are idle but were never processed; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, backing up old notes/handoff/preferences and writing the plugin-aware preferences template; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace (path; non-git or missing paths are recorded and stay Queued until they are git checkouts) / remove_workspace (path); write_bindings (slug?). The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
@@ -177,7 +238,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update tasks in a local project. Actions: list; get (taskId) returns the task, worker state, pending done line, report, and reportFile; create (tasks: [{title, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, joins?, parentId?}]); update (taskId, patch: {title?, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, doc?, joins?, parentId?}); set_status (taskId, status: 'For Review'|'Done'|'Canceled'); answer (taskId, answer) resumes a worker with the owner's answer or records a non-worker decision; add_decision (text). Use set_status For Review only after checks pass.",
+          "Inspect and update tasks in a local project. Actions: list; get (taskId) returns the task, worker state, pending done line, report, and reportFile; create (tasks: [{title, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, joins?, parentId?, goalId?}]); update (taskId, patch: {title?, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, doc?, joins?, parentId?, goalId?}); set_status (taskId, status: 'For Review'|'Done'|'Canceled'); answer (taskId, answer) resumes a worker with the owner's answer or records a non-worker decision; add_decision (text); archive_done (taskIds?) appends eligible Done rows to archived.md and removes them from the tracker (default: Done rows with no checkout, no kept branches, and no attached watch). Use set_status For Review only after checks pass.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
@@ -185,7 +246,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_worker",
         description:
-          "Start and steer worker sessions for local project tasks. Actions: spawn (taskId, goal?, doneBar?, constraints?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?) prepares git identity/worktree, allocates attempt token and worker name, builds the kickoff, creates the child session, and starts it. If model is omitted, the worker agent's configured model is used when present, otherwise the coordinator session's model is inherited; the effective model is saved for replacements. steer (taskId, message, kind?: 'corrective'|'resume'|'answer', replace?: boolean, workerName?) sends the next attempt to the current worker; corrective steers increment redirects and replace the worker after two, while answer/resume clear owner questions or archive/stop state. Steer and answer are refused while the project is archived or owner-stopped; unarchive/continue first. replace works like steer with replace=true; a failed replacement leaves an interrupted running worker recorded as stopped, not silently running. result/get (taskId) returns the task and full report. If steer fails on a resume/answer it falls back to a fresh worker.",
+          "Start and steer worker sessions for local project tasks. Actions: spawn (taskId, goal?, doneBar?, constraints?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?) validates the task first, prepares git identity/worktree (a clean shared checkout with the task branch checked out gets a hold/<TASK-ID> branch; a dirty one returns code checkout_blocked with paths; startPr works only for worktree), allocates attempt token and worker name, builds the kickoff (including slice branches for joins), creates the child session, and starts it. If model is omitted, the worker agent's configured model is used when present, otherwise the coordinator session's model is inherited; the effective model is saved for replacements. A failed spawn rolls back task edits and the worker number. steer (taskId, message, kind?: 'corrective'|'resume'|'answer', replace?: boolean, workerName?) sends the next attempt to the current worker; corrective steers increment redirects and replace the worker after two, while answer/resume clear owner questions or archive/stop state. Steer and answer are refused while the project is archived or owner-stopped, while the task is waiting on the owner, while a result is being processed, or when closed; unarchive/continue first. replace works like steer with replace=true and a replacement never inherits the previous worker's done file; a failed replacement leaves an interrupted running worker recorded as stopped. A stacked child task whose parent merged gets retarget instructions on its next steer. result/get (taskId) returns the task and full report. If steer fails on a resume/answer it falls back to a fresh worker.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
@@ -193,7 +254,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_watch",
         description:
-          "Manage plugin-owned local timers: PR keep-ready watches, subscriptions, and one-off reports. Actions: list; add_pr (taskId, pr, repo?, interval? default 15 minutes); add_subscription (label or name, prompt, trigger: {type:'every', every:'15 minutes'} | {type:'cron', cron:'0 9 * * 1-5', tz?} | {type:'at', at:'in 20 minutes'|ISO}, taskId?, pr?, expires?); pause (id, by?: 'owner'|'stop'|'archive'); resume (id); remove (id); set_report (at?, planFile?) marks overnight in effect and optionally arms a one-off report timer; clear_report removes overnight and report timers. Subscription expiry is scheduled at the expiry time so it ends without running the prompt. Every synthetic wake text starts with 'oc-local-project wake:'; subscription wake text has a short header followed by the stored prompt. Timers run locally while OpenCode runs; missed slots fire once late when the plugin loads, and failed synthetic delivery is retried about once a minute without losing one-off/report wakes.",
+          "Manage plugin-owned local timers: PR keep-ready watches, subscriptions, and one-off reports. Actions: list; add_pr (taskId, pr, repo?, interval? default 15 minutes); add_subscription (label or name, prompt, trigger: {type:'every', every:'15 minutes'} | {type:'cron', cron:'0 9 * * 1-5', tz?} | {type:'at', at:'in 20 minutes'|ISO}, taskId?, pr?, expires?); pause (id) pauses as the owner; resume (id); remove (id); set_report (at?, planFile?) validates at before replacing any report timer, marks overnight in effect, and optionally arms a one-off report timer; clear_report removes overnight and report timers. Adding or changing watches is refused while the project is archived or owner-stopped. Subscription expiry is scheduled at the expiry time so it ends without running the prompt, and a prompt due before expiry is still delivered if its retry crosses the expiry. Every synthetic wake text starts with 'oc-local-project wake:'; subscription wake text has a short header followed by the stored prompt. Timers live while OpenCode runs; missed slots fire once late when the plugin loads, each plugin location re-scans periodically, and failed delivery keeps the exact wake and retries about once a minute without losing one-off, report, or worker-completion wakes.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.watchAction(caller, args)),
@@ -201,7 +262,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_pr",
         description:
-          "Check and merge a task's pull request like the ready workflow. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state and draft status, fetches base and head, runs git merge-tree, compares failing CI with same-workflow jobs from the base branch's run on the exact fetched base commit, checks unresolved review threads for a PR-author reply after the last non-author comment (paginated), and steers the worker once per new failure token or head, replacing the worker after two redirects. It returns merge and CI status as separate facts and ready:true only when the PR is open and not draft, merge is clean, CI has no PR-only failures and no pending checks (unless noChecksReported is allowed with allowNoChecks:true for a repo with no CI), and every unresolved thread has a PR-author reply. merge (taskId, method?: 'merge'|'squash'|'rebase', allowNoChecks?) runs sync first, requires the task to be in For Review, re-reads the PR head/state, and merges with --match-head-commit pinned to the checked head. The coordinator decides whether to merge; never merge when the owner asked to do it themselves.",
+          "Check and merge a task's pull request like the ready workflow. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state and draft status, picks the local git remote matching the GitHub repo gh resolves, fetches base and head, runs git merge-tree, compares failing checks with the exact fetched base commit (same-workflow Actions runs for the same event plus commit check-runs/statuses for non-Actions checks; cancelled checks are non-blocking; failed comparisons are reported unclassified and never steered), checks unresolved review threads for a reply from the PR author or the authenticated account after the last non-author comment (paginated), and steers the worker once per new failure token or head. Conflict and failure redirects count per worker across heads; the second PR-sync redirect replaces the worker and resets the count. Concurrent syncs for a task are serialized. Returns merge and CI status as separate facts and ready:true only when the PR is open and not draft, merge is clean, CI has no PR-only failures/unclassified failures and no pending checks (unless noChecksReported is allowed with allowNoChecks:true for a repo with no CI), and every unresolved thread has a reply. merge (taskId, method?: 'merge'|'squash'|'rebase', allowNoChecks?) runs sync first, requires For Review, re-reads the PR head/state, merges with --match-head-commit pinned to the checked head, and confirms GitHub reports MERGED; a merge-queue/auto-merge exit 0 returns {merged:false, queued:true} and keeps the task and watches as they are. A confirmed merge marks child tasks whose parentId is this task for retargeting on their next steer. merge_local (taskId, baseBranch?) merges a For Review worktree task's coord/<TASK-ID> branch into the clean shared checkout's current branch (or baseBranch) without a PR; conflicts are returned without changing state, and children are marked for retargeting. The coordinator decides whether to merge; never merge when the owner asked to do it themselves.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.prAction(caller, args)),
@@ -216,12 +277,32 @@ export default Plugin.define({
       })
     })
 
+    try {
+      await service.retryPendingNotifications()
+    } catch (err) {
+      console.error("[oc-local-project] initial notification retry error:", err)
+    }
     await syncTimers()
+    periodicHandle = setInterval(() => {
+      void periodicSweep()
+    }, 20_000)
+    ;(periodicHandle as any).unref?.()
     console.log("[oc-local-project] plugin ready")
 
     return () => {
+      disposed = true
+      if (periodicHandle) {
+        clearInterval(periodicHandle)
+        periodicHandle = null
+      }
+      if (pendingSyncHandle) {
+        clearTimeout(pendingSyncHandle)
+        pendingSyncHandle = null
+      }
       for (const t of timers.values()) clearTimeout(t.handle)
       timers.clear()
+      for (const r of idleRetries.values()) clearTimeout(r.timer)
+      idleRetries.clear()
     }
   },
 })
