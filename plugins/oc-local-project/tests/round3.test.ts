@@ -1107,6 +1107,29 @@ describe("round 3 audit fixes and features", () => {
     expect(replaced.replaced).toBe(true)
     expect(replaced.worker.model).toEqual({ providerID: "opencode-go", id: "other-model", variant: "low" })
 
+    // A normal non-replacing steer rejects a model argument instead of silently ignoring it.
+    const badSteer = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "steer",
+      taskId: task1,
+      message: "switch model without replacing",
+      model: "opencode-go/deepseek-v4.1-flash#low",
+    })
+    expect(badSteer.ok).toBe(false)
+    expect(badSteer.error).toContain("replace")
+
+    // The replace action works without a message and normalizes an object id carrying #variant.
+    const replacedNoMessage = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "replace",
+      taskId: mediaId,
+      model: { providerID: "opencode-go", id: "muse-ember-1.1#high" },
+    })
+    expect(replacedNoMessage.ok).toBe(true)
+    expect(replacedNoMessage.replaced).toBe(true)
+    expect(replacedNoMessage.worker.model).toEqual({ providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" })
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Continue the task from the current checkout")
+
     // Explicit string model with a variant wins over project defaults.
     const third = await t.service.taskAction(t.caller, {
       slug: t.slug,
@@ -1122,6 +1145,23 @@ describe("round 3 audit fixes and features", () => {
     expect(s3.ok).toBe(true)
     expect(s3.worker.model).toEqual({ providerID: "opencode-go", id: "third-model", variant: "max" })
 
+    const alias = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "update",
+      taskId: third.created[0].id,
+      patch: { tags: ["Media"] },
+    })
+    expect(alias.ok).toBe(true)
+    expect(alias.task.tag).toBe("media")
+    const badPatch = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "update",
+      taskId: third.created[0].id,
+      patch: { bogus: true },
+    })
+    expect(badPatch.ok).toBe(false)
+    expect(badPatch.error).toContain("Unknown task patch field")
+
     const cleared = await t.service.projectAction(t.caller, {
       slug: t.slug,
       action: "set_worker_model",
@@ -1130,5 +1170,64 @@ describe("round 3 audit fixes and features", () => {
     })
     expect(cleared.ok).toBe(true)
     expect(cleared.workerModels.media).toBeUndefined()
+  })
+
+  test("reconciliation waits for running background shells and surfaces session provider errors", async () => {
+    const t = await setup("bgrunning")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const info = t.ctx.sessions.get(sid)
+    info.time = { created: Date.now() - 5000, busy: Date.now() - 1000, idle: Date.now() - 500 }
+    {
+      const sf = path.join(t.store, "state.json")
+      const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+      s.tasks[0].worker.runningSince = Date.now() - 20_000
+      await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    }
+    t.ctx.contexts.set(sid, [{ type: "shell", status: "running", shellID: "sh_1", command: "long compositing job" }])
+    // No done line yet because the worker's background shell is still running: leave it running.
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "list" })
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("running")
+    expect(t.ctx.synthetics.length).toBe(0)
+
+    // Once the shell exits and the worker writes its done line, normal reconciliation finishes it.
+    t.ctx.contexts.set(sid, [
+      { type: "shell", status: "exited", shellID: "sh_1", command: "long compositing job" },
+      { type: "assistant", content: [{ type: "text", text: "background job finished" }] },
+    ])
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", taskId)
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "list" })
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("finished")
+    expect(state.tasks[0].worker.handledLine).toBe("none")
+
+    // A provider failure with no done line is surfaced in the stopped wake reason.
+    const t2 = await setup("providergone")
+    const task2 = `${t2.prefix}-1`
+    const spawn2 = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: task2 })
+    const sid2 = spawn2.worker.sessionID
+    t2.ctx.sessions.get(sid2).time = { created: Date.now() - 5000, busy: Date.now() - 1000, idle: Date.now() - 500 }
+    {
+      const sf2 = path.join(t2.store, "state.json")
+      const s2 = JSON.parse(await fsp.readFile(sf2, "utf8"))
+      s2.tasks[0].worker.runningSince = Date.now() - 20_000
+      await fsp.writeFile(sf2, JSON.stringify(s2, null, 2))
+    }
+    t2.ctx.contexts.set(sid2, [
+      {
+        type: "idle",
+        outcome: "failed",
+        error: { type: "provider.no-route", message: "Model unavailable: opencode-go/muse-ember-1.1#high" },
+      },
+    ])
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "list" })
+    const state2 = JSON.parse(await fsp.readFile(path.join(t2.store, "state.json"), "utf8"))
+    expect(state2.tasks[0].worker.status).toBe("stopped")
+    expect(state2.tasks[0].worker.stoppedReason).toContain("Model unavailable")
+    expect(t2.ctx.synthetics[t2.ctx.synthetics.length - 1].text).toContain("Model unavailable")
   })
 })

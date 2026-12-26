@@ -265,6 +265,50 @@ function lastAssistantText(messages: any[]): string {
   return ""
 }
 
+function formatSessionError(err: any): string {
+  if (!err) return ""
+  if (typeof err === "string") return err.trim()
+  const type = err.type ? String(err.type) : ""
+  const message = err.message ? String(err.message) : ""
+  const body = err.response?.body ? String(err.response.body).trim() : ""
+  const main = [type, message].filter(Boolean).join(": ")
+  const text = body && !message.includes(body) ? `${main} (${body.slice(0, 240)})` : main
+  return text.trim()
+}
+
+function lastSessionError(messages: any[]): string {
+  if (!Array.isArray(messages)) return ""
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (!m || typeof m !== "object") continue
+    if (m.type === "idle" || m.type === "assistant") {
+      const text = formatSessionError(m.error)
+      if (text) return text
+    }
+  }
+  return ""
+}
+
+function runningBackgroundFromMessages(messages: any[]): string[] {
+  const out: string[] = []
+  if (!Array.isArray(messages)) return out
+  for (const m of messages) {
+    if (!m || typeof m !== "object") continue
+    if (m.type === "shell" && String(m.status ?? "").toLowerCase() === "running") {
+      const cmd = String(m.command ?? "").trim()
+      out.push(`shell ${cmd ? `"${cmd.slice(0, 120)}"` : String(m.shellID ?? "running")}`)
+    }
+    if (m.type === "assistant" && Array.isArray(m.content)) {
+      for (const p of m.content) {
+        if (p && p.type === "tool" && String(p.state?.status ?? "").toLowerCase() === "running") {
+          out.push(`tool ${String(p.name ?? p.id ?? "running")}`)
+        }
+      }
+    }
+  }
+  return [...new Set(out)]
+}
+
 function workerIsActive(worker: WorkerRecord | null | undefined): boolean {
   return !!worker && (worker.status === "starting" || worker.status === "running" || worker.status === "finishing")
 }
@@ -275,7 +319,8 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
       `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
       `Report:\n${truncate(worker.report || "(no report text)", 3000)}\n\n` +
-      `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill. Run the checks before moving ${task.id} to For Review; if they fail or quality is short, call oc_lp_worker steer with the failure detail.`
+      `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill. Run the checks before moving ${task.id} to For Review; if they fail or quality is short, call oc_lp_worker steer with the failure detail.\n` +
+      `Note: internal/${task.id}.md is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; keep coordinator notes under docs/ or another filename.`
     )
   }
   if (task.awaitingOwner) {
@@ -294,7 +339,8 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
     `Report:\n${truncate(worker.report || "(no report text)", 2500)}\n\n` +
     (task.stoppedByOwner
       ? `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }), then call oc_lp_project action "stop" so the project is paused cleanly, tell the owner it is stopped, and send no steer until the owner says continue.`
-      : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.`)
+      : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.\n` +
+        `Note: internal/${task.id}.md is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; keep coordinator notes under docs/ or another filename.`)
   )
 }
 
@@ -641,6 +687,21 @@ export class ProjectService {
     if (!(await exists(archive.to))) return
     await fsp.rm(archive.from, { force: true }).catch(() => {})
     await fsp.rename(archive.to, archive.from).catch(() => {})
+  }
+
+  private async sessionMessages(sessionID: string): Promise<any[]> {
+    try {
+      let convo: any = await this.ctx.session.context({ sessionID })
+      if (convo && !Array.isArray(convo) && Array.isArray(convo.data)) convo = convo.data
+      if (convo && !Array.isArray(convo) && Array.isArray(convo.messages)) convo = convo.messages
+      return Array.isArray(convo) ? convo : []
+    } catch {
+      return []
+    }
+  }
+
+  private async sessionBackground(sessionID: string): Promise<string[]> {
+    return runningBackgroundFromMessages(await this.sessionMessages(sessionID))
   }
 
   private async readDoneFile(file: string): Promise<string | null> {
@@ -1389,6 +1450,8 @@ export class ProjectService {
           const busyAt = info?.time?.busy
           const isIdle = idleAt !== undefined && idleAt !== null && (!busyAt || idleAt >= busyAt)
           if (info && (isIdle || info.outcome)) {
+            const bg = await this.sessionBackground(w.sessionID)
+            if (bg.length > 0) continue
             const r = await this.onIdle(w.sessionID, undefined, { verifyIdle: true })
             if ((r as any).handled) reconciled.push({ taskId: t.id, ...(r as any) })
           }
@@ -2085,7 +2148,10 @@ export class ProjectService {
           parentId: data.parentId ?? null,
           goalId: data.goalId ? String(data.goalId) : null,
           joins: Array.isArray(data.joins) ? data.joins.map(String) : [],
-          tag: data.tag ? String(data.tag).trim().toLowerCase() || null : null,
+          tag: (() => {
+            const raw = data.tag ?? (Array.isArray(data.tags) ? data.tags[0] : data.tags)
+            return raw ? String(raw).trim().toLowerCase() || null : null
+          })(),
           createdAt: now,
           updatedAt: now,
         }
@@ -2104,7 +2170,32 @@ export class ProjectService {
       if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing tasks." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
-      const patch = args.patch ?? args
+      const hasPatchObject = args.patch && typeof args.patch === "object"
+      const patch: any = hasPatchObject ? { ...args.patch } : { ...args }
+      if (!hasPatchObject) {
+        delete patch.action
+        delete patch.slug
+        delete patch.taskId
+      }
+      for (const key of ["tag", "tags"]) {
+        if (patch[key] === undefined && args[key] !== undefined) patch[key] = args[key]
+      }
+      if (patch.tags !== undefined && patch.tag === undefined) {
+        if (Array.isArray(patch.tags)) {
+          if (patch.tags.length > 1) return { ok: false, error: "Only one tag per task is supported; pass tag or a single-item tags array." }
+          patch.tag = patch.tags.length ? patch.tags[0] : null
+        } else {
+          patch.tag = patch.tags
+        }
+      }
+      const allowedPatch = ["title", "goal", "doneBar", "constraints", "form", "repo", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
+      const unknown = Object.keys(patch).filter((k) => !allowedPatch.includes(k) && patch[k] !== undefined)
+      if (unknown.length > 0) {
+        return {
+          ok: false,
+          error: `Unknown task patch field(s): ${unknown.join(", ")}. Supported fields: ${allowedPatch.filter((k) => k !== "tags").join(", ")} (tags may alias a single tag).`,
+        }
+      }
       if (patch.title !== undefined && String(patch.title).trim()) task.title = String(patch.title).trim()
       if (patch.goal !== undefined) task.goal = textField(patch.goal)
       if (patch.doneBar !== undefined) task.doneBar = textField(patch.doneBar)
@@ -2543,13 +2634,19 @@ export class ProjectService {
           const agentList: any = await this.ctx.agent?.list?.()
           const list = Array.isArray(agentList) ? agentList : agentList?.data
           const info = Array.isArray(list) ? list.find((a: any) => a && (a.id === agent || a.name === agent)) : null
-          if (info?.model) effectiveModel = info.model
+          if (info?.model) {
+            const parsed = this.parseModel(info.model)
+            if (parsed) effectiveModel = parsed
+          }
         } catch {}
       }
       if (!effectiveModel) {
         try {
           const callerInfo = await this.ctx.session.get({ sessionID: caller.sessionID })
-          if (callerInfo?.model) effectiveModel = callerInfo.model
+          if (callerInfo?.model) {
+            const parsed = this.parseModel(callerInfo.model)
+            if (parsed) effectiveModel = parsed
+          }
         } catch {}
       }
 
@@ -2664,11 +2761,18 @@ export class ProjectService {
   private parseModel(input: any): { providerID: string; id: string; variant?: string } | null {
     if (!input) return null
     if (typeof input === "object" && input.providerID && input.id) {
-      const out: { providerID: string; id: string; variant?: string } = {
-        providerID: String(input.providerID),
-        id: String(input.id),
+      let id = String(input.id).trim()
+      let variant = input.variant ? String(input.variant).trim() : ""
+      const hash = id.lastIndexOf("#")
+      if (hash > 0) {
+        if (!variant) variant = id.slice(hash + 1).trim()
+        id = id.slice(0, hash).trim()
       }
-      if (input.variant) out.variant = String(input.variant)
+      const out: { providerID: string; id: string; variant?: string } = {
+        providerID: String(input.providerID).trim(),
+        id,
+      }
+      if (variant) out.variant = variant
       return out
     }
     if (typeof input === "string" && input.includes("/")) {
@@ -2749,9 +2853,12 @@ export class ProjectService {
   private async steerWorkerInner(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const taskId = String(args.taskId ?? "")
     const kind = ["corrective", "resume", "answer"].includes(String(args.kind)) ? String(args.kind) : "corrective"
-    const message = String(args.message ?? "").trim()
-    if (!message) return { ok: false, error: "message is required for a steer." }
     const forceReplace = Boolean(args.replace)
+    let message = String(args.message ?? "").trim()
+    if (!message && forceReplace) {
+      message = "Continue the task from the current checkout, finish the remaining work, run the done-bar checks, and write the done file."
+    }
+    if (!message) return { ok: false, error: "message is required for a steer (optional when replace is true)." }
 
     const decision = await this.withProject(slug, async (state, store) => {
       if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before steering a worker." }
@@ -2771,13 +2878,16 @@ export class ProjectService {
       let modelOverride: { providerID: string; id: string; variant?: string } | null = null
       if (args.model !== undefined && args.model !== null && args.model !== "") {
         modelOverride = this.parseModel(args.model)
-        if (!modelOverride) return { ok: false, error: "model must be 'provider/model' or a model reference object." }
+        if (!modelOverride) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or a model reference object." }
       }
       const worker = task.worker
       if (worker.interruptingUntil && Date.now() < worker.interruptingUntil) {
         return { ok: false, error: `Task ${task.id} is still being interrupted; wait a moment and retry.` }
       }
       const shouldReplace = forceReplace || (kind === "corrective" && worker.redirects >= 2)
+      if (modelOverride && !shouldReplace) {
+        return { ok: false, error: "model can only be changed when replacing a worker; pass replace: true or use spawn." }
+      }
       const prevToken = worker.attempt
       const token = await this.allocateToken(store, task.id, prevToken)
       const oldHandled = worker.handledLine ?? worker.pending?.line ?? null
@@ -2810,7 +2920,7 @@ export class ProjectService {
         } catch {}
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
-        const replacementModel = modelOverride ?? this.resolveProjectWorkerModel(state, task) ?? worker.model ?? null
+        const replacementModel = modelOverride ?? this.resolveProjectWorkerModel(state, task) ?? this.parseModel(worker.model) ?? worker.model ?? null
         let child: any = null
         try {
           child = await this.ctx.session.create({
@@ -4925,12 +5035,10 @@ export class ProjectService {
 
     // Slow reads happen outside the lock.
     let reply = ""
-    try {
-      let convo: any = await this.ctx.session.context({ sessionID })
-      if (convo && !Array.isArray(convo) && Array.isArray(convo.data)) convo = convo.data
-      if (convo && !Array.isArray(convo) && Array.isArray(convo.messages)) convo = convo.messages
-      reply = lastAssistantText(Array.isArray(convo) ? convo : [])
-    } catch {}
+    const convoMessages = await this.sessionMessages(sessionID)
+    reply = lastAssistantText(convoMessages)
+    const sessionError = lastSessionError(convoMessages)
+    const runningBackground = runningBackgroundFromMessages(convoMessages)
 
     // Phase 2: record the result and a durable notification outbox entry, then release the lock before notifying.
     let phase2: any
@@ -4945,7 +5053,20 @@ export class ProjectService {
       const reportFile = this.reportPath(store, task.id)
       const existingReport = await readText(reportFile)
       const doneLine = await this.readDoneFile(worker.doneFile)
-      worker.report = reply || worker.report || existingReport || ""
+      if (!doneLine && runningBackground.length > 0) {
+        // The worker's turn ended while its own background work is still running; let it wake again
+        // when that work reports instead of finalizing it as a missing done file.
+        worker.status = "running"
+        worker.finishingSince = undefined
+        worker.runningSince = Date.now()
+        task.updatedAt = Date.now()
+        await this.writeProjectDocs(store, state)
+        return {
+          done: true as const,
+          result: { ok: true, handled: false, backgroundOutstanding: true, reason: "background work outstanding", background: runningBackground },
+        }
+      }
+      worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
       if (!existingReport && worker.report) {
         await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
       }
@@ -4955,7 +5076,7 @@ export class ProjectService {
       task.worker.handledLine = doneLine
       if (!doneLine) {
         worker.status = "stopped"
-        worker.stoppedReason = "no done line"
+        worker.stoppedReason = sessionError ? `no done line (session error: ${sessionError})` : "no done line"
         task.awaitingOwner = false
         task.ownerQuestion = null
       } else {
