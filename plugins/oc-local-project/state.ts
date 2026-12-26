@@ -46,6 +46,7 @@ export interface WorkerRecord {
   report?: string
   stoppedReason?: string
   expectedCancel?: boolean
+  interruptingUntil?: number
   startedAt: number
   runningSince?: number
   finishingSince?: number

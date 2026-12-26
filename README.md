@@ -129,7 +129,7 @@ The plugin source runs inside OpenCode's bundled Bun runtime with only Node buil
 
 ```sh
 cd plugins/oc-local-project
-bun test --timeout 30000
+bun test --timeout 60000
 ```
 
 The tests create temporary git repositories and fake OpenCode session contexts (and a fake `gh` runner for PR tests); they cover project creation, workspace relocation, legacy-store import and binding rewrite, binding ownership, spawn/finish/steer/replace cycles, model inheritance/replacement, failed steer/replacement/spawn rollback, owner questions and answers, stop/continue, archive/unarchive (including stop-then-archive), checkout blocker and hold-branch recovery, local merge, joining tasks, stacked-task retargeting, timer retry/expiry and worker-notification outbox, initial-commit approval, cleanup, archive_done, and schedule parsing (including star-prefixed day fields, IANA zones and leap-day cron). PR tests with the fake `gh` cover draft/no-checks, base comparison for Actions and external checks, multi-run base commits, cancelled checks, PR-only steer/redirect/replacement, unclassified base failures, conflict redirects across heads, thread viewer replies and reviewer follow-ups, merge-queue confirmation, and merge authority.

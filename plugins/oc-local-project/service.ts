@@ -523,6 +523,7 @@ export class ProjectService {
       const task = this.taskById(state, taskId)
       if (!task) return { found: false, watches: [], children: [], baseRef: baseRef || null, mergedAt, alreadyMerged: false }
       const wasMerged = Boolean(task.pr?.mergedAt)
+      const beforeSnap = JSON.stringify({ pr: task.pr ?? null, mb: task.mergeBaseBranch ?? null, ma: task.mergedAt ?? null })
       const r = await this.removePrWatchesForTaskLocked(state, task.id)
       task.pr = {
         ...(task.pr ?? {}),
@@ -536,10 +537,12 @@ export class ProjectService {
       task.updatedAt = Date.now()
       // Mark children only on the first observation, so re-syncing an already merged PR does not re-arm a
       // retarget flag that the child's kickoff or steer already consumed.
-      const children = wasMerged
+      const retargetBase = baseRef || task.mergeBaseBranch || null
+      const children = wasMerged || !retargetBase
         ? []
-        : this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, remote ?? "origin", Date.now())
-      if (!wasMerged || r.length > 0) await this.writeProjectDocs(store, state, note)
+        : this.markChildrenForRetargetLocked(state, task, retargetBase, remote ?? "origin", Date.now())
+      const changed = beforeSnap !== JSON.stringify({ pr: task.pr ?? null, mb: task.mergeBaseBranch ?? null, ma: task.mergedAt ?? null })
+      if (changed || r.length > 0) await this.writeProjectDocs(store, state, note)
       return {
         found: true,
         watches: r,
@@ -1257,7 +1260,7 @@ export class ProjectService {
         await this.writeProjectDocs(store, state)
       }
       let bindings: any[] = []
-      if (!state.archived) bindings = await writeAllBindings(store.dir, state)
+      if (!state.archived && !state.ownerStop) bindings = await writeAllBindings(store.dir, state)
       const openTasks = state.tasks.filter((t) => t.status !== "Done" && t.status !== "Canceled")
       const taskViews: any[] = []
       for (const t of openTasks) {
@@ -1300,7 +1303,7 @@ export class ProjectService {
         if (active.length < 2) continue
         if (!active.every((t) => t.status === "For Review" || t.status === "Done")) continue
         const ids = new Set(active.map((t) => t.id))
-        const hasJoin = state.tasks.some((t) => (t.joins ?? []).some((j) => ids.has(j)))
+        const hasJoin = state.tasks.some((t) => t.status !== "Canceled" && (t.joins ?? []).some((j) => ids.has(j)))
         if (!hasJoin) joinReady.push({ goalId, sliceIds: active.map((t) => t.id).sort() })
       }
       return {
@@ -1534,6 +1537,21 @@ export class ProjectService {
     const ref = await this.resolveProjectRef(args.slug, caller)
     const slug = ref.slug
     const toInterrupt: string[] = []
+    const interruptTasks: { sessionID: string; taskId: string }[] = []
+    const clearInterruptFlags = async (projectSlug: string, targets: { sessionID: string; taskId: string }[]) => {
+      if (targets.length === 0) return
+      await this.withProject(projectSlug, async (state, store) => {
+        let changed = false
+        for (const target of targets) {
+          const task = this.taskById(state, target.taskId)
+          if (task?.worker?.sessionID === target.sessionID && task.worker.interruptingUntil) {
+            task.worker.interruptingUntil = undefined
+            changed = true
+          }
+        }
+        if (changed) await this.writeProjectDocs(store, state)
+      })
+    }
     const info = await this.withProject(slug, async (state, store) => {
       state.archived = true
       const keptOwnerQuestions: string[] = []
@@ -1561,7 +1579,6 @@ export class ProjectService {
       }
       for (const task of state.tasks) {
         if (task.status !== "In Progress") continue
-        if (task.worker) task.worker.notifyPending = null
         if (task.awaitingOwner) {
           keptOwnerQuestions.push(task.id)
           continue
@@ -1580,15 +1597,22 @@ export class ProjectService {
           stoppedTasks.push(task.id)
           if (worker.status === "running" || worker.status === "starting") {
             worker.expectedCancel = true
-            if (worker.sessionID) toInterrupt.push(worker.sessionID)
+            if (worker.sessionID) {
+              toInterrupt.push(worker.sessionID)
+              worker.interruptingUntil = Date.now() + 60_000
+              interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
+            }
           }
           worker.status = "stopped"
           continue
         }
+        worker.notifyPending = null
         // ordinary running/stopped worker: clear its done file when it matches what was handled, then stop
         if (worker.sessionID) {
           worker.expectedCancel = true
           toInterrupt.push(worker.sessionID)
+          worker.interruptingUntil = Date.now() + 60_000
+          interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
         }
         const cur = await this.readDoneFile(worker.doneFile)
         if (cur && (handled === null || cur === handled)) {
@@ -1633,6 +1657,7 @@ export class ProjectService {
         interrupted.push({ sessionID: sid, ok: false, error: String(err?.message ?? err) })
       }
     }
+    await clearInterruptFlags(slug, interruptTasks).catch(() => {})
     const stateView = await this.currentState(slug)
     return { ...info, interrupted, project: projectSummary(stateView.state) }
   }
@@ -1669,6 +1694,11 @@ export class ProjectService {
           } else if (isReportWatch(w) && w.at <= now) {
             w.at = now
           }
+        }
+      }
+      for (const t of state.tasks) {
+        if (t.status === "In Progress" && t.awaitingOwner && t.worker?.notifyPending) {
+          t.worker.notifyPending.nextAt = Math.min(t.worker.notifyPending.nextAt, now)
         }
       }
       const resumeTasks: { taskId: string; spawn: boolean }[] = []
@@ -1726,6 +1756,21 @@ export class ProjectService {
     const ref = await this.resolveProjectRef(args.slug, caller)
     const slug = ref.slug
     const toInterrupt: string[] = []
+    const interruptTasks: { sessionID: string; taskId: string }[] = []
+    const clearInterruptFlags = async (projectSlug: string, targets: { sessionID: string; taskId: string }[]) => {
+      if (targets.length === 0) return
+      await this.withProject(projectSlug, async (state, store) => {
+        let changed = false
+        for (const target of targets) {
+          const task = this.taskById(state, target.taskId)
+          if (task?.worker?.sessionID === target.sessionID && task.worker.interruptingUntil) {
+            task.worker.interruptingUntil = undefined
+            changed = true
+          }
+        }
+        if (changed) await this.writeProjectDocs(store, state)
+      })
+    }
     const info = await this.withProject(slug, async (state, store) => {
       state.ownerStop = true
       const now = Date.now()
@@ -1740,7 +1785,6 @@ export class ProjectService {
       for (const task of state.tasks) {
         if (task.status !== "In Progress") continue
         if (task.awaitingOwner) {
-          if (task.worker) task.worker.notifyPending = null
           continue
         }
         task.stoppedByOwner = true
@@ -1748,7 +1792,11 @@ export class ProjectService {
         if (worker) {
           if (worker.status === "running" || worker.status === "starting") {
             worker.expectedCancel = true
-            if (worker.sessionID) toInterrupt.push(worker.sessionID)
+            if (worker.sessionID) {
+              toInterrupt.push(worker.sessionID)
+              worker.interruptingUntil = Date.now() + 60_000
+              interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
+            }
           }
           worker.status = "stopped"
           worker.notifyPending = null
@@ -1767,6 +1815,7 @@ export class ProjectService {
         interrupted.push({ sessionID: sid, ok: false, error: String(err?.message ?? err) })
       }
     }
+    await clearInterruptFlags(slug, interruptTasks).catch(() => {})
     const { state } = await this.currentState(slug)
     return { ...info, interrupted, project: projectSummary(state) }
   }
@@ -1785,15 +1834,20 @@ export class ProjectService {
         await this.writeProjectDocs(store, state, `${dateString(now)} — continued by owner, but workspace needs attention (${problem}); tasks and watches remain paused.`)
         return { resumeTasks: [] as string[], workspaceProblem: problem }
       }
-      const hadStopPausedWatches = state.watches.some((w) => w.paused === "stop")
+      const hadStopPausedWatches = state.watches.some((w) => w.paused === "stop" || w.paused === "archive")
       for (const w of state.watches) {
-        if (w.paused === "stop") {
+        if (w.paused === "stop" || w.paused === "archive") {
           w.paused = null
           ;(w as any).retryAt = null
           ;(w as any).pendingWake = null
           if (isSubWatch(w)) w.nextDueAt = w.ended ? null : nextSlotAfter(w.trigger, w.nextDueAt, now)
           else if (isPrWatch(w)) w.nextDueAt = now + w.intervalMs
           else if (isReportWatch(w) && w.at <= now) w.at = now
+        }
+      }
+      for (const t of state.tasks) {
+        if (t.status === "In Progress" && t.awaitingOwner && t.worker?.notifyPending) {
+          t.worker.notifyPending.nextAt = Math.min(t.worker.notifyPending.nextAt, now)
         }
       }
       const resumeTasks: { taskId: string; spawn: boolean }[] = []
@@ -2382,6 +2436,11 @@ export class ProjectService {
       task.branch = branch
       task.sharedBranch = sharedBranch
       task.relocationRequeued = false
+      task.issueHead = null
+      task.issueTokens = []
+      task.issueRedirects = 0
+      task.conflictHead = null
+      task.conflictRedirects = 0
       task.updatedAt = Date.now()
 
       const doneFile = this.doneFilePath(state.workspace, task.id)
@@ -2487,6 +2546,7 @@ export class ProjectService {
         try {
           await this.ctx.session.remove?.({ sessionID: child.id })
         } catch {}
+        if (staleDone) await writeFileEnsured(doneFile, staleDone.endsWith("\n") ? staleDone : staleDone + "\n").catch(() => {})
         await this.restoreReport(archive)
         await this.writeProjectDocs(store, snapshot)
         return { ok: false, code: "spawn_failed", error: `could not start worker: ${String(err?.message ?? err)}` }
@@ -2561,6 +2621,9 @@ export class ProjectService {
         if (!modelOverride) return { ok: false, error: "model must be 'provider/model' or a model reference object." }
       }
       const worker = task.worker
+      if (worker.interruptingUntil && Date.now() < worker.interruptingUntil) {
+        return { ok: false, error: `Task ${task.id} is still being interrupted; wait a moment and retry.` }
+      }
       const shouldReplace = forceReplace || (kind === "corrective" && worker.redirects >= 2)
       const prevToken = worker.attempt
       const token = await this.allocateToken(store, task.id, prevToken)
@@ -2708,6 +2771,7 @@ export class ProjectService {
           try {
             await this.ctx.session.remove?.({ sessionID: child.id })
           } catch {}
+          if (staleDone) await writeFileEnsured(doneFile, staleDone.endsWith("\n") ? staleDone : staleDone + "\n").catch(() => {})
           await this.restoreReport(archived)
           const snap = snapshot
           const oldSnap = snap.tasks.find((t) => t.id === task.id)?.worker
@@ -2744,7 +2808,7 @@ export class ProjectService {
       // Normal steer of the existing worker session. Archive the old report first so an archive failure
       // can be reported without having already delivered the prompt.
       const checkout = task.checkout || task.repo
-      const doneFile = this.doneFilePath(state.workspace, task.id)
+      const doneFile = worker.doneFile || this.doneFilePath(state.workspace, task.id)
       const prompt = buildSteerPrompt({ task, workerName, token, checkout, doneFile, message: promptMessage })
       let archived: { moved: boolean; from: string; to: string }
       try {
@@ -3803,8 +3867,6 @@ export class ProjectService {
           return { mode: "steer_new", seen, redirects, tokens, next, replace: next >= 2 }
         }
         if (t.status === "In Progress") {
-          t.conflictHead = null
-          t.conflictRedirects = 0
           t.updatedAt = Date.now()
           await this.writeProjectDocs(store, state)
           return { mode: "no_steer", seen, redirects, tokens, message: "The worker is still handling the failures already sent for this head; no repeat steer was sent." }
@@ -3813,8 +3875,6 @@ export class ProjectService {
         return { mode: "steer_repeat", seen, redirects, tokens, next, replace: next >= 2 }
       }
       if (noChecksReported && !extra.allowNoChecks) {
-        t.conflictHead = null
-        t.conflictRedirects = 0
         t.updatedAt = Date.now()
         await this.writeProjectDocs(store, state)
         return { mode: "no_checks" }
@@ -3825,8 +3885,6 @@ export class ProjectService {
         return { mode: "unclassified" }
       }
       const ready = ci.pending.length === 0 && prOnlyFailing.length === 0 && threads.unresolvedNoReply.length === 0 && unclassifiedFailing.length === 0
-      t.conflictHead = null
-      t.conflictRedirects = 0
       if (ready) {
         t.issueHead = null
         t.issueTokens = []
@@ -3931,10 +3989,26 @@ export class ProjectService {
           error: `Task ${task.id} has a recorded pull request (${label}); use oc_lp_pr action merge for it instead of a local merge.`,
         }
       }
+      if (task.mergedAt) {
+        return {
+          ok: true,
+          merged: true,
+          alreadyMerged: true,
+          local: true,
+          taskId: task.id,
+          baseBranch: task.mergeBaseBranch ?? null,
+          commit: task.mergeCommit ?? null,
+          childrenMarkedForRetarget: [],
+          message: `Task ${task.id} was already recorded as merged.`,
+        }
+      }
       const now = Date.now()
       const markChildren = (baseRef: string | null) => this.markChildrenForRetargetLocked(state, task, baseRef, null, now)
       if (task.form === "shared") {
-        const commit = await headSha(task.checkout || task.repo)
+        const sharedRepo = task.checkout || task.repo
+        if (!(await isGitCheckout(sharedRepo))) return { ok: false, merged: false, error: `${sharedRepo} is not a git checkout.` }
+        const commit = await headSha(sharedRepo)
+        if (!commit) return { ok: false, merged: false, error: `could not read HEAD in ${sharedRepo}.` }
         task.mergedAt = now
         task.mergeCommit = commit
         task.mergeBaseBranch = task.sharedBranch || (await currentBranch(task.repo)) || null
@@ -3970,6 +4044,7 @@ export class ProjectService {
         if (t.id === task.id) return false
         if (t.status !== "In Progress" && t.status !== "For Review") return false
         if (t.form !== "shared") return false
+        if (!samePath(t.repo, repo)) return false
         const branches = [t.branch, t.sharedBranch].filter(Boolean) as string[]
         return branches.some((b) => b === baseBranch || (current !== null && b === current))
       })

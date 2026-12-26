@@ -132,14 +132,15 @@ function lockIsStale(info: LockInfo, staleMs: number, now: number): boolean {
   return mtimeOld && atOld
 }
 
-async function acquireGate(gatePath: string, waitMs = 5000): Promise<fsp.FileHandle | null> {
+async function acquireGate(gatePath: string, waitMs = 5000): Promise<{ handle: fsp.FileHandle; token: string } | null> {
   const start = Date.now()
   while (true) {
+    const token = crypto.randomBytes(8).toString("hex")
     try {
       const handle = await fsp.open(gatePath, "wx")
       try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now() }), "utf8")
-        return handle
+        await handle.writeFile(JSON.stringify({ pid: process.pid, at: Date.now(), token }), "utf8")
+        return { handle, token }
       } catch (err) {
         try {
           await handle.close()
@@ -151,7 +152,26 @@ async function acquireGate(gatePath: string, waitMs = 5000): Promise<fsp.FileHan
       if (err?.code !== "EEXIST") throw err
       try {
         const st = await fsp.stat(gatePath)
-        if (Date.now() - st.mtimeMs > 30000) await fsp.rm(gatePath, { force: true }).catch(() => {})
+        if (Date.now() - st.mtimeMs > 30000) {
+          // Move a stale gate aside atomically; only delete it when the moved file is the stale one we saw.
+          let oldToken = ""
+          try {
+            oldToken = String(JSON.parse(await fsp.readFile(gatePath, "utf8"))?.token ?? "")
+          } catch {}
+          const aside = `${gatePath}.stale-${crypto.randomBytes(4).toString("hex")}`
+          try {
+            await fsp.rename(gatePath, aside)
+            let movedToken = ""
+            try {
+              movedToken = String(JSON.parse(await fsp.readFile(aside, "utf8"))?.token ?? "")
+            } catch {}
+            if (oldToken && movedToken && oldToken !== movedToken) {
+              await fsp.rename(aside, gatePath).catch(() => {})
+            } else {
+              await fsp.rm(aside, { force: true }).catch(() => {})
+            }
+          } catch {}
+        }
       } catch {}
       if (Date.now() - start > waitMs) return null
       await sleep(10 + Math.floor(Math.random() * 15))
@@ -159,14 +179,28 @@ async function acquireGate(gatePath: string, waitMs = 5000): Promise<fsp.FileHan
   }
 }
 
-async function releaseGate(gatePath: string, handle: fsp.FileHandle | null): Promise<void> {
-  if (handle) {
-    try {
-      await handle.close()
-    } catch {}
-  }
+async function releaseGate(gatePath: string, gate: { handle: fsp.FileHandle; token: string } | null): Promise<void> {
+  if (!gate) return
+  try {
+    await gate.handle.close()
+  } catch {}
+  // Only remove the gate if it still carries our token; a delayed old holder must not delete a newer gate.
+  let currentToken = ""
+  try {
+    currentToken = String(JSON.parse(await fsp.readFile(gatePath, "utf8"))?.token ?? "")
+  } catch {}
+  if (currentToken !== gate.token) return
   for (let i = 0; i < 5; i++) {
     try {
+      const handle = await fsp.open(gatePath, "r")
+      try {
+        const raw = await handle.readFile("utf8")
+        if (String(JSON.parse(raw)?.token ?? "") !== gate.token) return
+      } catch {
+        return
+      } finally {
+        await handle.close().catch(() => {})
+      }
       await fsp.rm(gatePath, { force: true })
       return
     } catch {

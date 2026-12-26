@@ -899,6 +899,37 @@ describe("round 3 audit fixes and features", () => {
     expect(t.ctx.synthetics.length).toBe(0)
   })
 
+  test("failed replacement restores the previous worker's unhandled done file", async () => {
+    const t = await setup("replrestore")
+    const taskId = `${t.prefix}-1`
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", taskId)
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "old-unhandled\n", "utf8")
+    // The replacement's new session is the second created session in this fake context.
+    t.ctx.failPromptFor.add("ses_r3_2")
+    const res = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId, kind: "corrective", replace: true, message: "retry" })
+    expect(res.ok).toBe(false)
+    expect((await fsp.readFile(doneFile, "utf8")).trim()).toBe("old-unhandled")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("stopped")
+    expect(state.tasks[0].worker.handledLine ?? null).toBeNull()
+  })
+
+  test("a normal steer addresses the worker's recorded done file path", async () => {
+    const t = await setup("donefilepath")
+    const taskId = `${t.prefix}-1`
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    const custom = path.join(t.dataDir, "custom-done", "unique-done-path.txt")
+    state.tasks[0].worker.doneFile = custom
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const steer = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId, kind: "corrective", message: "continue" })
+    expect(steer.ok).toBe(true)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("unique-done-path.txt")
+  })
+
   test("add_decision records decisions and non-worker answers respect archive/stop guards", async () => {
     const t = await setup("decisionguard")
     const add = await t.service.taskAction(t.caller, { slug: t.slug, action: "add_decision", text: "use approach A" })
