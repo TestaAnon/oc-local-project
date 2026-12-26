@@ -146,6 +146,8 @@ function partsFor(
 }
 
 // Resolve a local wall-clock time in the target timezone to a UTC timestamp, handling DST offsets.
+// For ambiguous fall-back times, returns the earliest matching instant; for nonexistent spring-forward times,
+// returns the first valid instant whose local wall time is at/after the requested one.
 function wallToUtc(
   year: number,
   month: number,
@@ -162,11 +164,30 @@ function wallToUtc(
     const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0)
     return wall - Math.floor(t / 60000) * 60000
   }
-  const off1 = offsetAt(guess)
-  let res = guess - off1
-  const off2 = offsetAt(res)
-  if (off2 !== off1) res = guess - off2
-  return res
+  const offsets = new Set<number>()
+  for (const probe of [guess - 2 * 86400000, guess - 86400000, guess, guess + 86400000, guess + 2 * 86400000]) {
+    offsets.add(offsetAt(probe))
+  }
+  let best: number | null = null
+  for (const off of offsets) {
+    const cand = guess - off
+    const p = partsFor(cand, tz)
+    if (p.year === year && p.month === month && p.day === day && p.hour === hour && p.minute === minute) {
+      if (best === null || cand < best) best = cand
+    }
+  }
+  if (best !== null) return best
+  const cmp = (t: number): number => {
+    const p = partsFor(t, tz)
+    return (
+      (p.year - year) * 525600 + (p.month - month) * 43200 + (p.day - day) * 1440 + (p.hour - hour) * 60 + (p.minute - minute)
+    )
+  }
+  let t = Math.floor((guess - offsetAt(guess)) / 60000) * 60000
+  let guard = 0
+  while (guard++ < 3200 && cmp(t) < 0) t += 60000
+  while (cmp(t - 60000) >= 0) t -= 60000
+  return t
 }
 
 function addLocalDays(p: { year: number; month: number; day: number }, delta: number): { year: number; month: number; day: number } {

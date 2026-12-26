@@ -380,7 +380,7 @@ export class ProjectService {
   async notifySession(sessionID: string | null | undefined, text: string, description: string): Promise<{ ok: boolean; error?: string }> {
     if (!sessionID) return { ok: false, error: "no coordinator session is recorded" }
     try {
-      const info = await withTimeout(this.ctx.session.get({ sessionID }), 20_000, "session lookup")
+      const info = await withTimeout(this.ctx.session.get({ sessionID }), 10_000, "session lookup")
       if (!info) return { ok: false, error: `coordinator session ${sessionID} was not found` }
       if ((info as any).archived === true || info?.time?.archived) return { ok: false, error: `coordinator session ${sessionID} is archived` }
     } catch (err: any) {
@@ -493,6 +493,62 @@ export class ProjectService {
     const hash = crypto.createHash("sha1").update(canonical).digest("hex")
     const lockPath = path.join(projectsRoot(this.dataDir), ".repo-locks", `${hash}.lock`)
     return withFileLock(lockPath, fn, { timeoutMs: 5 * 60_000, staleMs: 180_000 })
+  }
+
+  private async recordPrMerged(
+    slug: string,
+    taskId: string,
+    prNum: number,
+    repo: string,
+    baseRef: string,
+    mergedAtRaw: unknown,
+    note: string,
+    remoteOverride?: string | null,
+  ): Promise<{
+    found: boolean
+    watches: string[]
+    children: string[]
+    baseRef: string | null
+    mergedAt: number
+    alreadyMerged: boolean
+  }> {
+    const parsed = mergedAtRaw ? Date.parse(String(mergedAtRaw)) : NaN
+    const mergedAt = Number.isFinite(parsed) ? parsed : Date.now()
+    let remote = remoteOverride
+    if (remote === undefined) {
+      const owner = await this.repoSlug(repo)
+      remote = owner ? await resolveRemoteForOwner(repo, owner) : null
+    }
+    return this.withProject(slug, async (state, store) => {
+      const task = this.taskById(state, taskId)
+      if (!task) return { found: false, watches: [], children: [], baseRef: baseRef || null, mergedAt, alreadyMerged: false }
+      const wasMerged = Boolean(task.pr?.mergedAt)
+      const r = await this.removePrWatchesForTaskLocked(state, task.id)
+      task.pr = {
+        ...(task.pr ?? {}),
+        number: prNum,
+        mergedAt: task.pr?.mergedAt ?? mergedAt,
+        repo: task.pr?.repo || repo,
+        baseRef: baseRef || task.pr?.baseRef,
+      }
+      task.mergedAt = task.mergedAt ?? task.pr.mergedAt ?? mergedAt
+      task.mergeBaseBranch = baseRef || task.mergeBaseBranch || null
+      task.updatedAt = Date.now()
+      // Mark children only on the first observation, so re-syncing an already merged PR does not re-arm a
+      // retarget flag that the child's kickoff or steer already consumed.
+      const children = wasMerged
+        ? []
+        : this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, remote ?? null, Date.now())
+      if (!wasMerged || r.length > 0) await this.writeProjectDocs(store, state, note)
+      return {
+        found: true,
+        watches: r,
+        children,
+        baseRef: task.mergeBaseBranch ?? null,
+        mergedAt: task.pr.mergedAt ?? mergedAt,
+        alreadyMerged: wasMerged,
+      }
+    })
   }
 
   private markChildrenForRetargetLocked(state: ProjectState, parent: TaskRecord, baseRef: string | null, remote: string | null, now: number): string[] {
@@ -1043,9 +1099,13 @@ export class ProjectService {
     const oldWorkspace = state.workspace
     // Relocating rewrites paths; doing that while work is still active in the old workspace would point its
     // checkout and worker done file at files that were never moved. Wait until active tasks are finished.
-    const blockingTasks = state.tasks.filter(
-      (t) => (t.status === "In Progress" || t.status === "For Review") && (t.checkout || t.branch || t.worker),
-    )
+    const blockingTasks = state.tasks.filter((t) => {
+      if (t.status !== "In Progress" && t.status !== "For Review") return false
+      if (!(t.checkout || t.branch || t.worker)) return false
+      const parked = Boolean(t.archiveStopped || t.stoppedByOwner)
+      const workerActive = Boolean(t.worker && ["running", "starting", "finishing"].includes(t.worker.status))
+      return !(parked && !workerActive)
+    })
     if (blockingTasks.length > 0) {
       return {
         ok: false,
@@ -1075,9 +1135,25 @@ export class ProjectService {
     }
     state.workspace = newWorkspace
     state.gitError = null
+    const requeuedTasks: string[] = []
     for (const task of state.tasks) {
       const open = task.status === "Queued" || task.status === "In Progress" || task.status === "For Review"
-      if (open && samePath(task.repo, oldWorkspace)) task.repo = newWorkspace
+      if (open && samePath(task.repo, oldWorkspace)) {
+        task.repo = newWorkspace
+        if (task.status === "In Progress" && (task.archiveStopped || task.stoppedByOwner)) {
+          // Nothing was moved to the new workspace, so restart this parked task from Queued.
+          task.status = "Queued"
+          task.checkout = null
+          task.branch = null
+          task.worker = null
+          task.holdBranch = null
+          task.archiveStopped = false
+          task.stoppedByOwner = false
+          task.checkoutBlocker = null
+          task.pr = null
+          requeuedTasks.push(task.id)
+        }
+      }
       if (task.status === "Queued") task.checkout = null
       task.checkoutBlocker = null
       if (task.pr?.repo && pathWithin(task.pr.repo, oldWorkspace)) task.pr = { ...task.pr, repo: undefined }
@@ -1134,7 +1210,7 @@ export class ProjectService {
     }
     await this.writeProjectDocs(store, state, `${dateString()} — workspace relocated from ${oldPosix} to ${newPosix} (${problem}).`)
     const bindings = await writeAllBindings(store.dir, state)
-    return { ok: true, from: oldWorkspace, to: newWorkspace, reason: problem, bindings, gitIdentity, removedOldBinding }
+    return { ok: true, from: oldWorkspace, to: newWorkspace, reason: problem, bindings, gitIdentity, removedOldBinding, requeuedTasks }
   }
 
   private async attachProject(caller: Caller, args: any): Promise<ToolResult> {
@@ -1145,7 +1221,7 @@ export class ProjectService {
     const result = await this.withProject(slug, async (state, store) => {
       let relocation: any = null
       let checkoutRecovery: any[] = []
-      if (!wake) {
+      if (!wake && !state.archived) {
         if (await this.workspaceProblem(state, store.dir)) {
           relocation = await this.relocateWorkspaceLocked(state, store, args.newWorkspace)
         }
@@ -1165,7 +1241,7 @@ export class ProjectService {
           }
         }
       }
-      if (!wake && (state.coordinatorSessionID !== caller.sessionID || relocation || checkoutRecovery.length > 0)) {
+      if (!wake && !state.archived && (state.coordinatorSessionID !== caller.sessionID || relocation || checkoutRecovery.length > 0)) {
         if (!wake && state.coordinatorSessionID !== caller.sessionID) state.coordinatorSessionID = caller.sessionID
         await this.writeProjectDocs(store, state)
       }
@@ -1428,7 +1504,7 @@ export class ProjectService {
       let bindings: any[] = []
       await withFileLock(path.join(finalDir, ".lock"), async () => {
         await saveState(finalDir, state)
-        bindings = await writeAllBindings(finalDir, state)
+        bindings = state.archived ? [] : await writeAllBindings(finalDir, state)
       })
       return {
         ok: true,
@@ -1462,7 +1538,7 @@ export class ProjectService {
             w.pendingWake = null
           }
         } else if (isPrWatch(w)) {
-          if (!w.paused) {
+          if (!w.ended && !w.paused) {
             w.paused = "archive"
             w.retryAt = null
             w.pendingWake = null
@@ -1560,6 +1636,7 @@ export class ProjectService {
     const phase = await this.withProject(slug, async (state, store) => {
       state.archived = false
       const now = Date.now()
+      const problem = await this.workspaceProblem(state, store.dir)
       const bindings = await writeAllBindings(store.dir, state)
       if (state.ownerStop) {
         for (const w of state.watches) {
@@ -1567,6 +1644,10 @@ export class ProjectService {
         }
         await this.writeProjectDocs(store, state, `${dateString(now)} — unarchived; owner stop remains in effect.`)
         return { ownerStillStopped: true as const, bindings, resumeTasks: [] as string[] }
+      }
+      if (problem) {
+        await this.writeProjectDocs(store, state, `${dateString(now)} — unarchived; workspace needs attention (${problem}); tasks and watches remain paused.`)
+        return { ownerStillStopped: false as const, workspaceProblem: problem, bindings, resumeTasks: [] as string[] }
       }
       for (const w of state.watches) {
         if (w.paused === "archive") {
@@ -1587,7 +1668,7 @@ export class ProjectService {
         if (t.status === "In Progress" && t.archiveStopped && !t.awaitingOwner) resumeTasks.push(t.id)
       }
       await this.writeProjectDocs(store, state, `${dateString(now)} — unarchived.`)
-      return { ownerStillStopped: false as const, bindings, resumeTasks }
+      return { ownerStillStopped: false as const, workspaceProblem: null as string | null, bindings, resumeTasks }
     })
     if (phase.ownerStillStopped) {
       return {
@@ -1596,6 +1677,18 @@ export class ProjectService {
         ownerStop: true,
         bindings: phase.bindings,
         message: "The project is unarchived but remains stopped until the owner says to continue.",
+      }
+    }
+    if ((phase as any).workspaceProblem) {
+      const problem = String((phase as any).workspaceProblem)
+      return {
+        ok: true,
+        archived: false,
+        ownerStop: false,
+        workspaceProblem: problem,
+        bindings: phase.bindings,
+        resumedTasks: [],
+        message: `The project is unarchived, but the workspace needs attention (${problem}). Tasks and watches remain paused: run attach to relocate or fix the workspace, then call unarchive again to resume them.`,
       }
     }
     for (const taskId of phase.resumeTasks) {
@@ -1675,6 +1768,12 @@ export class ProjectService {
       const wasStopped = state.ownerStop
       state.ownerStop = false
       const now = Date.now()
+      const problem = await this.workspaceProblem(state, store.dir)
+      if (problem) {
+        await this.writeProjectDocs(store, state, `${dateString(now)} — continued by owner, but workspace needs attention (${problem}); tasks and watches remain paused.`)
+        return { resumeTasks: [] as string[], workspaceProblem: problem }
+      }
+      const hadStopPausedWatches = state.watches.some((w) => w.paused === "stop")
       for (const w of state.watches) {
         if (w.paused === "stop") {
           w.paused = null
@@ -1691,14 +1790,25 @@ export class ProjectService {
           resumeTasks.push(t.id)
         }
       }
-      if (!wasStopped && resumeTasks.length === 0) return { already: true, resumeTasks: [] as string[] }
+      if (!wasStopped && !hadStopPausedWatches && resumeTasks.length === 0) return { already: true, resumeTasks: [] as string[] }
       await this.writeProjectDocs(store, state, `${dateString(now)} — continued by owner.`)
-      return { resumeTasks }
+      return { resumeTasks, workspaceProblem: null as string | null }
     })
     if ("error" in phase && phase.error) return { ok: false, error: phase.error }
     if ((phase as any).already) {
       const { state } = await this.currentState(slug)
       return { ok: true, alreadyRunning: true, project: projectSummary(state) }
+    }
+    if ((phase as any).workspaceProblem) {
+      const { state } = await this.currentState(slug)
+      return {
+        ok: true,
+        ownerStop: false,
+        project: projectSummary(state),
+        workspaceProblem: (phase as any).workspaceProblem,
+        resumedTasks: [],
+        message: `Continued, but the workspace needs attention (${(phase as any).workspaceProblem}). Tasks and watches remain paused: run attach to relocate or fix the workspace, then call continue again.`,
+      }
     }
     for (const taskId of phase.resumeTasks) {
       try {
@@ -1854,6 +1964,8 @@ export class ProjectService {
 
   private async updateTask(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing tasks." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing tasks." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
       const patch = args.patch ?? args
@@ -2012,6 +2124,8 @@ export class ProjectService {
       })
     }
     return this.withProject(slug, async (st, store) => {
+      if (st.archived) return { ok: false, error: "The project is archived. Unarchive it before answering." }
+      if (st.ownerStop) return { ok: false, error: "The project is stopped. Continue it before answering." }
       const t = this.taskById(st, taskId)
       if (!t) return { ok: false, error: `Task '${taskId}' was not found.` }
       t.awaitingOwner = false
@@ -2028,8 +2142,6 @@ export class ProjectService {
     const text = String(args.text ?? args.decision ?? "").trim()
     if (!text) return { ok: false, error: "text is required." }
     return this.withProject(slug, async (state, store) => {
-      if (st.archived) return { ok: false, error: "The project is archived. Unarchive it before answering." }
-      if (st.ownerStop) return { ok: false, error: "The project is stopped. Continue it before answering." }
       state.decisions = state.decisions ?? []
       state.decisions.push({ at: Date.now(), text })
       await this.writeProjectDocs(store, state)
@@ -2039,6 +2151,8 @@ export class ProjectService {
 
   private async archiveDoneTasks(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before archiving tasks." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before archiving tasks." }
       const requested: string[] | null = Array.isArray(args.taskIds) && args.taskIds.length > 0 ? args.taskIds.map(String) : null
       const movable = state.tasks.filter((t) => {
         if (t.status !== "Done") return false
@@ -2203,6 +2317,7 @@ export class ProjectService {
       let checkout = repo
       let branch: string | null = sharedBranch
       if (form === "worktree") {
+        const holdBefore = task.holdBranch
         let prep = await prepareWorktree(repo, task.id, startInfo.start)
         if (!prep.ok && prep.code === "branch_in_shared") {
           const recovery = await this.recoverSharedCheckout(state, task, repo)
@@ -2222,7 +2337,13 @@ export class ProjectService {
           sharedBranch = recovery.sharedBranch ?? sharedBranch
           prep = await prepareWorktree(repo, task.id, startInfo.start)
         }
-        if (!prep.ok) return { ok: false, code: prep.code ?? "worktree_failed", error: prep.message ?? "could not prepare worktree", repo }
+        if (!prep.ok) {
+          if (task.holdBranch && task.holdBranch !== holdBefore) {
+            task.updatedAt = Date.now()
+            await this.writeProjectDocs(store, state)
+          }
+          return { ok: false, code: prep.code ?? "worktree_failed", error: prep.message ?? "could not prepare worktree", repo }
+        }
         checkout = prep.path!
         branch = prep.branch!
       }
@@ -2433,8 +2554,8 @@ export class ProjectService {
       const retargetNote =
         task.retargetPending && retargetBase
           ? retargetRemote
-            ? `\n\nParent task merged. Retarget this child branch to base branch \`${retargetBase}\`: run \`git fetch ${retargetRemote} "${retargetBase}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : ""}. Work in your existing checkout; do not create another worktree.`
-            : `\n\nParent task was merged locally. Retarget this child branch to base branch \`${retargetBase}\`: merge the local base branch \`${retargetBase}\` into your branch (for example \`git merge ${retargetBase}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : ""}. Work in your existing checkout; do not create another worktree.`
+            ? `\n\nParent task merged. Retarget this child branch to base branch \`${retargetBase}\`: run \`git fetch ${retargetRemote} "${retargetBase}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : task.shipPr ? `, and open the pull request against base branch \`${retargetBase}\`` : ""}. Work in your existing checkout; do not create another worktree.`
+            : `\n\nParent task was merged locally. Retarget this child branch to base branch \`${retargetBase}\`: merge the local base branch \`${retargetBase}\` into your branch (for example \`git merge ${retargetBase}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : task.shipPr ? `, then open the pull request against base branch \`${retargetBase}\`` : ""}. Work in your existing checkout; do not create another worktree.`
           : ""
       const promptMessage = message + retargetNote
 
@@ -3034,7 +3155,6 @@ export class ProjectService {
           "--json",
           "databaseId,status,conclusion,headSha,workflowName,event,createdAt",
         ]
-        if (events.size === 1) args.push("--event", [...events][0])
         const list = await this.runGh(repo, args)
         if (!list.ok) {
           unclassifiedWorkflows.add(wfKey)
@@ -3058,8 +3178,7 @@ export class ProjectService {
           (r) =>
             String(r?.headSha ?? "").toLowerCase() === baseSha.toLowerCase() &&
             String(r?.status ?? "").toLowerCase() === "completed" &&
-            !["cancelled", "skipped"].includes(String(r?.conclusion ?? "").toLowerCase()) &&
-            (events.size === 0 || (Boolean(r?.event) && events.has(String(r.event)))),
+            !["cancelled", "skipped"].includes(String(r?.conclusion ?? "").toLowerCase()),
         )
         const inspected = candidates.slice(0, 25)
         if (candidates.length > inspected.length) {
@@ -3134,9 +3253,18 @@ export class ProjectService {
           if (parsed === null) {
             for (const n of externalNames) unclassifiedExternal.add(n.toLowerCase())
           } else {
+            const latest = new Map<string, { item: any; ts: number; rank: number }>()
+            let idx = 0
             for (const run of flattenPages(parsed, "check_runs")) {
               const n = String(run?.name ?? "").trim().toLowerCase()
+              idx++
               if (!wanted.has(n)) continue
+              const ts = Date.parse(String(run?.completed_at ?? run?.started_at ?? "")) || 0
+              const rank = Number.isFinite(Number(run?.id)) ? Number(run?.id) : idx
+              const prev = latest.get(n)
+              if (!prev || ts > prev.ts || (ts === prev.ts && rank >= prev.rank)) latest.set(n, { item: run, ts, rank })
+            }
+            for (const [n, { item: run }] of latest.entries()) {
               if (failedConclusions.has(String(run?.conclusion ?? "").toLowerCase())) {
                 keys.add(`::${n}`)
                 names.push(String(run?.name ?? ""))
@@ -3155,9 +3283,17 @@ export class ProjectService {
           if (statuses === null) {
             for (const n of externalNames) unclassifiedExternal.add(n.toLowerCase())
           } else {
+            const latest = new Map<string, { item: any; ts: number; rank: number }>()
+            let idx = 0
             for (const st of statuses) {
               const n = String(st?.context ?? "").trim().toLowerCase()
+              idx++
               if (!wanted.has(n)) continue
+              const ts = Date.parse(String(st?.updated_at ?? st?.created_at ?? "")) || 0
+              const prev = latest.get(n)
+              if (!prev || ts > prev.ts || (ts === prev.ts && idx >= prev.rank)) latest.set(n, { item: st, ts, rank: idx })
+            }
+            for (const [n, { item: st }] of latest.entries()) {
               if (["failure", "error"].includes(String(st?.state ?? "").toLowerCase())) {
                 keys.add(`::${n}`)
                 names.push(String(st?.context ?? ""))
@@ -3323,6 +3459,8 @@ export class ProjectService {
 
   private async syncPrUnlocked(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const initial = await this.currentState(slug)
+    if (initial.state.archived) return { ok: false, error: "The project is archived. Unarchive it before syncing pull requests." }
+    if (initial.state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before syncing pull requests." }
     const task0 = this.taskById(initial.state, String(args.taskId ?? ""))
     if (!task0) return { ok: false, error: `Task '${args.taskId}' was not found.` }
     const prNum = Number(args.pr ?? task0.pr?.number)
@@ -3349,40 +3487,26 @@ export class ProjectService {
       if (prState === "MERGED") {
         // The PR may have landed after being queued, or been merged by the owner outside the plugin. Record the
         // merge and retarget children exactly as a plugin-driven merge would, then stop the watch.
-        const observedOwner = await this.repoSlug(repo)
-        const observedRemote = observedOwner ? await resolveRemoteForOwner(repo, observedOwner) : null
-        const parsedMergedAt = view.data.mergedAt ? Date.parse(String(view.data.mergedAt)) : NaN
-        const mergedAt = Number.isFinite(parsedMergedAt) ? parsedMergedAt : Date.now()
-        const post = await this.withProject(slug, async (state, store) => {
-          const task = this.taskById(state, task0.id)
-          if (!task) return { watches: [] as string[], children: [] as string[] }
-          const r = await this.removePrWatchesForTaskLocked(state, task.id)
-          task.pr = {
-            ...(task.pr ?? {}),
-            number: prNum,
-            mergedAt: task.pr?.mergedAt ?? mergedAt,
-            repo: task.pr?.repo || repo,
-            baseRef: baseRef || task.pr?.baseRef,
-          }
-          task.mergeBaseBranch = baseRef || task.mergeBaseBranch || null
-          task.updatedAt = Date.now()
-          const children = this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, observedRemote, Date.now())
-          await this.writeProjectDocs(
-            store,
-            state,
-            `${dateString()} — PR #${prNum} is MERGED (observed during sync); task ${task.id} recorded as merged.`,
-          )
-          return { watches: r, children }
-        })
+        const post = await this.recordPrMerged(
+          slug,
+          task0.id,
+          prNum,
+          repo,
+          baseRef,
+          view.data.mergedAt,
+          `PR #${prNum} is MERGED (observed during sync); task ${task0.id} recorded as merged.`,
+        )
         return {
           ok: true,
           action: "merged",
           merged: true,
+          alreadyMerged: post.alreadyMerged,
           prState,
           pr: prNum,
           taskId: task0.id,
           head: viewHead,
-          baseRef: baseRef || null,
+          baseRef: post.baseRef || baseRef || null,
+          mergedAt: post.mergedAt,
           removedWatches: post.watches,
           childrenMarkedForRetarget: post.children,
           message: `PR #${prNum} is MERGED. Recorded the merge, removed keep-ready watches${post.children.length ? `, and marked child task(s) ${post.children.join(", ")} for retargeting` : ""}.`,
@@ -3797,6 +3921,7 @@ export class ProjectService {
       const branch = task.branch || taskBranchName(task.id)
       if (!(await isGitCheckout(repo))) return { ok: false, merged: false, error: `${repo} is not a git checkout.` }
       const current = await currentBranch(repo)
+      const originalHead = current ? null : await headSha(repo)
       const requestedBase = args.baseBranch ? String(args.baseBranch).trim() : null
       const baseBranch = requestedBase || current
       if (!baseBranch) return { ok: false, merged: false, error: `The shared checkout in ${repo} is not on a branch.` }
@@ -3842,14 +3967,18 @@ export class ProjectService {
           if (switched && current) await switchBranch(repo, current).catch(() => {})
           return { ok: false, merged: false, error: `git merge ${branch} failed: ${(merge.stderr || merge.stdout || merge.error || "").trim()}` }
         }
+        const commit = await headSha(repo)
         let switchedBack = false
         let switchBackWarning: string | undefined
         if (switched && current && current !== baseBranch) {
           const back = await switchBranch(repo, current)
           if (back.ok) switchedBack = true
           else switchBackWarning = `Merged into ${baseBranch}, but the shared checkout could not switch back to ${current}: ${back.message}`
+        } else if (switched && !current && originalHead) {
+          const back = await git(repo, ["switch", "--detach", originalHead], { timeoutMs: 60000 })
+          if (back.ok) switchedBack = true
+          else switchBackWarning = `Merged into ${baseBranch}, but the shared checkout could not return to detached HEAD ${originalHead}: ${(back.stderr || back.stdout || back.error || "").trim()}`
         }
-        const commit = await headSha(repo)
         task.mergedAt = now
         task.mergeCommit = commit
         task.mergeBaseBranch = baseBranch
@@ -3876,8 +4005,22 @@ export class ProjectService {
 
   private async mergePrUnlocked(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     if (String(args?.action ?? "merge") === "merge_local") return this.mergeLocal(caller, slug, args)
+    const early = await this.withProject(slug, async (state) => {
+      if (state.archived) return { error: "The project is archived. Unarchive it before merging." }
+      if (state.ownerStop) return { error: "The project is stopped. Continue it before merging." }
+      const task = this.taskById(state, String(args.taskId ?? ""))
+      if (!task) return { error: `Task '${args.taskId}' was not found.` }
+      if (task.status !== "For Review") {
+        return { error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
+      }
+      return { ok: true }
+    })
+    if ((early as any).error) return { ok: false, merged: false, error: (early as any).error }
     const sync = await this.syncPrUnlocked(caller, slug, args)
     if (!sync.ok) return { ok: false, merged: false, error: sync.error ?? "PR sync failed", sync }
+    if (sync.action === "merged" || (sync.merged === true && sync.ready !== true)) {
+      return { ...sync, ok: true, merged: true, alreadyMerged: true, sync }
+    }
     if (!sync.ready) return { ok: false, merged: false, error: sync.message ?? "The pull request is not ready to merge.", sync }
     const pre = await this.withProject(slug, async (state) => {
       if (state.archived) return { error: "The project is archived." }
@@ -3898,8 +4041,36 @@ export class ProjectService {
     const remoteName = await resolveRemoteForOwner(repo, nameWithOwner)
     const liveView = await this.ghPrView(repo, prNum)
     if (!liveView.ok) return { ok: false, merged: false, error: liveView.error, sync }
-    if (String(liveView.data.state ?? "").toUpperCase() !== "OPEN") {
-      return { ok: false, merged: false, error: `PR #${prNum} is no longer open.`, sync }
+    const liveState = String(liveView.data.state ?? "").toUpperCase()
+    if (liveState !== "OPEN") {
+      if (liveState === "MERGED") {
+        const post = await this.recordPrMerged(
+          slug,
+          String(args.taskId ?? ""),
+          prNum,
+          repo,
+          String(liveView.data.baseRefName ?? sync.baseRef ?? ""),
+          liveView.data.mergedAt,
+          `PR #${prNum} merged.`,
+          remoteName,
+        )
+        return {
+          ok: true,
+          merged: true,
+          alreadyMerged: true,
+          pr: prNum,
+          repo,
+          nameWithOwner,
+          baseRef: post.baseRef,
+          mergedAt: post.mergedAt,
+          head: sync.head,
+          removedWatches: post.watches,
+          childrenMarkedForRetarget: post.children,
+          message: `PR #${prNum} was already merged on GitHub; recorded the merge.`,
+          sync,
+        }
+      }
+      return { ok: false, merged: false, error: `PR #${prNum} is no longer open (${liveState}).`, sync }
     }
     if (Boolean(liveView.data.isDraft)) return { ok: false, merged: false, error: `PR #${prNum} is a draft.`, sync }
     const liveHead = String(liveView.data.headRefOid ?? "")
@@ -3951,19 +4122,16 @@ export class ProjectService {
     }
     const mergedAtRaw = afterMergeView.data.mergedAt ? Date.parse(String(afterMergeView.data.mergedAt)) : NaN
     const now = Number.isFinite(mergedAtRaw) ? mergedAtRaw : Date.now()
-    const post = await this.withProject(slug, async (state, store) => {
-      const task = this.taskById(state, String(args.taskId ?? ""))
-      const r = task ? await this.removePrWatchesForTaskLocked(state, task.id) : []
-      let children: string[] = []
-      if (task) {
-        task.pr = { ...(task.pr ?? {}), number: prNum, mergedAt: now, repo: task.pr?.repo || repo, baseRef: sync.baseRef || task.pr?.baseRef }
-        task.mergeBaseBranch = sync.baseRef || task.mergeBaseBranch || null
-        task.updatedAt = now
-        children = this.markChildrenForRetargetLocked(state, task, sync.baseRef || task.mergeBaseBranch || null, remoteName, now)
-      }
-      await this.writeProjectDocs(store, state, `${dateString(now)} — PR #${prNum} merged.`)
-      return { watches: r, childrenMarkedForRetarget: children, baseRef: sync.baseRef ?? null }
-    })
+    const post = await this.recordPrMerged(
+      slug,
+      String(args.taskId ?? ""),
+      prNum,
+      repo,
+      sync.baseRef || "",
+      new Date(now).toISOString(),
+      `PR #${prNum} merged.`,
+      remoteName,
+    )
     return {
       ok: true,
       merged: true,
@@ -3974,7 +4142,8 @@ export class ProjectService {
       baseRef: post.baseRef,
       head: sync.head,
       removedWatches: post.watches,
-      childrenMarkedForRetarget: post.childrenMarkedForRetarget,
+      childrenMarkedForRetarget: post.children,
+      mergedAt: post.mergedAt,
       output: (res.stdout || res.stderr || "").trim(),
       sync,
     }
@@ -4506,7 +4675,7 @@ export class ProjectService {
       }
       worker.pending = { line: doneLine ?? "", report: worker.report, receivedAt: now, ...(worker.stoppedReason ? { reason: worker.stoppedReason } : {}) }
       // Lease the direct delivery for 30 seconds; retryPendingNotifications delivers it if this call crashes or fails.
-      const claimNextAt = now + 30_000
+      const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
       task.updatedAt = now
       await this.writeProjectDocs(store, state)
@@ -4595,7 +4764,7 @@ export class ProjectService {
           })
           if (!task || !task.worker) return null
           const worker = task.worker
-          const leaseNextAt = now + 30_000
+          const leaseNextAt = now + 150_000
           worker.notifyPending = { attempts: worker.notifyPending!.attempts, nextAt: leaseNextAt, ...(worker.notifyPending!.lastError ? { lastError: worker.notifyPending!.lastError } : {}) }
           await this.writeProjectDocs(store, state)
           const doneLine = worker.pending?.line || worker.handledLine || null
@@ -4651,6 +4820,10 @@ export class ProjectService {
       for (const w of state.watches) {
         if (watchIsPaused(w)) continue
         if (w.retryAt !== null && w.retryAt !== undefined) {
+          if (isPrWatch(w)) {
+            const t = this.taskById(state, w.taskId)
+            if (!w.active || watchIsEnded(w) || !t || t.status === "Done" || t.status === "Canceled") continue
+          }
           // A pending wake carries a delivery lease: do not re-arm before it expires while a send is in flight.
           const pending = (w as any).pendingWake as { leaseUntil?: number | null } | null | undefined
           const due = pending ? Math.max(w.retryAt, pending.leaseUntil ?? 0) : w.retryAt
@@ -4689,11 +4862,17 @@ export class ProjectService {
       const retrying = Boolean(watch.pendingWake) && watch.retryAt !== null && watch.retryAt !== undefined
       if (retrying) {
         if (watch.retryAt !== dueAt) return { kind: "skip" as const, skipped: "stale timer" }
+        if (isPrWatch(watch)) {
+          const t = this.taskById(state, watch.taskId)
+          if (!watch.active || watchIsEnded(watch) || !t || t.status === "Done" || t.status === "Canceled") {
+            return { kind: "skip" as const, skipped: "pr watch closed" }
+          }
+        }
         const pending = watch.pendingWake!
         if (pending.leaseUntil && pending.leaseUntil > now) {
           return { kind: "skip" as const, skipped: "delivery in flight", nextDueAt: pending.leaseUntil }
         }
-        const leaseUntil = now + 30_000
+        const leaseUntil = now + 150_000
         watch.pendingWake = { ...pending, leaseUntil }
         watch.retryAt = leaseUntil
         await this.writeProjectDocs(store, state)
@@ -4786,7 +4965,7 @@ export class ProjectService {
         return { kind: "skip" as const, skipped: "unsupported watch" }
       }
 
-      const claimRetryAt = now + 30_000
+      const claimRetryAt = now + 150_000
       watch.pendingWake = { text, description, transition, leaseUntil: claimRetryAt }
       watch.retryAt = claimRetryAt
       watch.lastError = null

@@ -80,11 +80,11 @@ export async function buildKickoff(input: {
     lines.push("Parent retargeting:")
     if (task.retargetRemote) {
       lines.push(
-        `Parent task merged. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: run \`git fetch ${task.retargetRemote} "${task.retargetBaseRef}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
+        `Parent task merged. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: run \`git fetch ${task.retargetRemote} "${task.retargetBaseRef}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : task.shipPr ? `, and open the pull request against base branch \`${task.retargetBaseRef}\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
       )
     } else {
       lines.push(
-        `Parent task was merged locally. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: merge the local base branch \`${task.retargetBaseRef}\` into your branch (for example \`git merge ${task.retargetBaseRef}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
+        `Parent task was merged locally. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: merge the local base branch \`${task.retargetBaseRef}\` into your branch (for example \`git merge ${task.retargetBaseRef}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : task.shipPr ? `, then open the pull request against base branch \`${task.retargetBaseRef}\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
       )
     }
     lines.push("")

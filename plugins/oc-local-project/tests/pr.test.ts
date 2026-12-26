@@ -84,6 +84,8 @@ class FakeGh {
   mergeQueue = false
   calls: any[][] = []
   prViewError: string | null = null
+  prViews = 0
+  mergeOnPrView = 0
 
   ok(stdout = "", stderr = ""): any {
     return { ok: true, code: 0, exitCode: 0, stdout, stderr }
@@ -98,6 +100,11 @@ class FakeGh {
     if (a[0] === "repo" && a[1] === "view") return this.ok(this.ownerName + "\n")
     if (a[0] === "pr" && a[1] === "view") {
       if (this.prViewError) return this.fail(this.prViewError)
+      this.prViews++
+      if (this.mergeOnPrView && this.prViews === this.mergeOnPrView) {
+        this.pr.state = "MERGED"
+        this.pr.mergedAt = new Date().toISOString()
+      }
       return this.ok(JSON.stringify(this.pr))
     }
     if (a[0] === "pr" && a[1] === "checks") {
@@ -232,10 +239,11 @@ describe("PR sync and merge", () => {
       { name: "Vercel CI", workflow: "", bucket: "fail", state: "FAILURE" },
       { name: "matrix-sibling", workflow: "CI", event: "pull_request", bucket: "cancel", state: "CANCELLED" },
     ]
-    // Two runs on the base commit for workflow CI; the failure is in the first, not the latest.
+    // Two runs on the base commit for workflow CI; the failure is in the first, not the latest. Base runs are
+    // normally push-triggered even though the PR check reports event pull_request.
     t.fake.runsByWorkflow["CI"] = [
-      { databaseId: 11, headSha: t.baseSha, status: "completed", conclusion: "failure", event: "pull_request" },
-      { databaseId: 12, headSha: t.baseSha, status: "completed", conclusion: "success", event: "pull_request" },
+      { databaseId: 11, headSha: t.baseSha, status: "completed", conclusion: "failure", event: "push" },
+      { databaseId: 12, headSha: t.baseSha, status: "completed", conclusion: "success", event: "push" },
     ]
     t.fake.jobsByRun["11"] = [{ name: "test", conclusion: "failure" }]
     t.fake.jobsByRun["12"] = [{ name: "lint", conclusion: "success" }]
@@ -277,6 +285,64 @@ describe("PR sync and merge", () => {
     expect(t2.ctx.prompts.length).toBe(1)
   })
 
+  test("external base checks use the latest result per context, so a superseded failure does not excuse the PR", async () => {
+    const t = await setupPr("latestexternal")
+    t.fake.checks = [{ name: "Vercel CI", workflow: "", bucket: "fail", state: "FAILURE" }]
+    t.fake.externalStatuses = [
+      { context: "Vercel CI", state: "failure", updated_at: "2026-01-01T00:00:00Z" },
+      { context: "Vercel CI", state: "success", updated_at: "2026-01-02T00:00:00Z" },
+    ]
+    t.fake.externalCheckRuns = [
+      { name: "Vercel CI", conclusion: "failure", completed_at: "2026-01-01T00:00:00Z", id: 1 },
+      { name: "Vercel CI", conclusion: "success", completed_at: "2026-01-02T00:00:00Z", id: 2 },
+    ]
+    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(res.ok).toBe(true)
+    expect(res.ready).toBe(false)
+    expect(res.action).toBe("steered")
+    expect(res.ci.prOnlyFailing).toContain("Vercel CI")
+    expect(res.ci.baseFailing).toEqual([])
+  })
+
+  test("merge succeeds when the PR is already merged or merges between sync and the live re-read", async () => {
+    const t = await setupPr("mergealready")
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", "PRT-1")
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    await t.service.onIdle(t.spawn.worker.sessionID)
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "PRT-1", status: "For Review" })
+    t.fake.checks = []
+    t.fake.noChecks = true
+    t.fake.pr.state = "MERGED"
+    t.fake.pr.mergedAt = "2026-12-26T11:00:00.000Z"
+    const already = await t.service.prAction(t.caller, { slug: t.slug, action: "merge", taskId: "PRT-1", pr: 1, allowNoChecks: true })
+    expect(already.ok).toBe(true)
+    expect(already.merged).toBe(true)
+    expect(already.action).toBe("merged")
+    const state1 = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state1.tasks[0].pr.mergedAt).toBe(Date.parse("2026-12-26T11:00:00.000Z"))
+    expect(state1.tasks[0].mergedAt).toBeGreaterThan(0)
+
+    // A second setup where the PR turns MERGED only when merge's live re-read runs.
+    const t2 = await setupPr("mergeliverace")
+    const done2 = path.join(t2.repo, ".opencode", "local-project-done", "PRT-1")
+    await fsp.mkdir(path.dirname(done2), { recursive: true })
+    await fsp.writeFile(done2, "none\n", "utf8")
+    await t2.service.onIdle(t2.spawn.worker.sessionID)
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "set_status", taskId: "PRT-1", status: "For Review" })
+    t2.fake.checks = []
+    t2.fake.noChecks = true
+    t2.fake.pr.mergeable = "MERGEABLE"
+    t2.fake.prViews = 0
+    t2.fake.mergeOnPrView = 2
+    const race = await t2.service.prAction(t2.caller, { slug: t2.slug, action: "merge", taskId: "PRT-1", pr: 1, allowNoChecks: true })
+    expect(race.ok).toBe(true)
+    expect(race.merged).toBe(true)
+    expect(race.alreadyMerged).toBe(true)
+    const state2 = JSON.parse(await fsp.readFile(path.join(t2.store, "state.json"), "utf8"))
+    expect(state2.tasks[0].pr.mergedAt).toBeGreaterThan(0)
+  })
+
   test("observed MERGED during sync records the merge, removes watches, and retargets children", async () => {
     const t = await setupPr("observedmerged")
     const child = await t.service.taskAction(t.caller, {
@@ -304,7 +370,18 @@ describe("PR sync and merge", () => {
     expect(kid.retargetPending).toBe(true)
     expect(kid.retargetBaseRef).toBe("main")
     expect(kid.retargetRemote).toBe("origin")
+    expect(res.mergedAt).toBe(Date.parse("2026-12-26T10:00:00.000Z"))
     expect(state.watches.some((w: any) => w.kind === "pr" && !w.ended)).toBe(false)
+    // Re-syncing the same merged PR is idempotent and does not re-arm a consumed retarget flag.
+    kid.retargetPending = false
+    await fsp.writeFile(path.join(t.store, "state.json"), JSON.stringify(state, null, 2))
+    const again = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(again.ok).toBe(true)
+    expect(again.action).toBe("merged")
+    expect(again.alreadyMerged).toBe(true)
+    expect(again.childrenMarkedForRetarget).toEqual([])
+    const stateAgain = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(stateAgain.tasks.find((x: any) => x.id === "PRT-2").retargetPending).toBe(false)
   })
 
   test("draft PR and no-checks-reported are not ready", async () => {
@@ -443,15 +520,15 @@ describe("PR sync and merge", () => {
     expect(state.watches.some((w: any) => w.kind === "pr" && !w.ended)).toBe(false)
   })
 
-  test("merge refuses a task that is not For Review", async () => {
+  test("merge refuses a task that is not For Review before syncing or steering", async () => {
     const t = await setupPr("notreview")
-    t.fake.checks = []
-    t.fake.noChecks = true
-    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "merge", taskId: "PRT-1", pr: 1, allowNoChecks: true })
+    t.fake.checks = [{ name: "unit", workflow: "CI", event: "pull_request", bucket: "fail", state: "FAILURE" }]
+    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "merge", taskId: "PRT-1", pr: 1 })
     expect(res.ok).toBe(false)
     expect(res.merged).toBe(false)
     expect(res.error).toContain("For Review")
     expect(t.fake.pr.state).toBe("OPEN")
+    expect(t.ctx.prompts.length).toBe(1)
   })
 
   test("a reviewer follow-up after an author reply reopens the thread token and steers", async () => {

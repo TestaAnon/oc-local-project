@@ -651,6 +651,11 @@ describe("round 3 audit fixes and features", () => {
     expect(merged.switchedBack).toBe(true)
     expect((await cmd(t.repo, ["branch", "--show-current"])).trim()).toBe("other")
     expect((await cmd(t.repo, ["show", "main:task.txt"])).trim()).toBe("work")
+    // The recorded merge commit is the commit on main, not the branch switched back to.
+    const mainSha = (await cmd(t.repo, ["rev-parse", "main"])).trim()
+    expect(merged.commit).toBe(mainSha)
+    const mergedState = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(mergedState.tasks[0].mergeCommit).toBe(mainSha)
     // Once a PR is recorded, merge_local refuses and leaves the branch alone.
     const file = path.join(t.store, "state.json")
     const state = JSON.parse(await fsp.readFile(file, "utf8"))
@@ -762,7 +767,8 @@ describe("round 3 audit fixes and features", () => {
     expect(release).toBeTruthy()
     const upcoming = await t.service.upcomingWatches()
     const entry = upcoming.find((u) => u.id === sub.watch.id)
-    expect(entry!.dueAt).toBeGreaterThan(Date.now() + 1000)
+    // The lease must exceed the whole session lookup + synthetic wake timeout budget across fallback sessions.
+    expect(entry!.dueAt).toBeGreaterThan(Date.now() + 120_000)
     const dup = await t.service.fireTimer(t.slug, sub.watch.id, sub.watch.nextDueAt)
     expect(dup.fired).not.toBe(true)
     release!()
@@ -822,5 +828,72 @@ describe("round 3 audit fixes and features", () => {
     expect(nextCronAfter("30 1 * * *", "America/New_York", Date.UTC(2027, 2, 14, 5, 0))).toBe(Date.UTC(2027, 2, 14, 6, 30))
     expect(nextCronAfter("0 3 * * *", "America/New_York", Date.UTC(2027, 2, 14, 6, 0))).toBe(Date.UTC(2027, 2, 14, 7, 0))
     expect(nextCronAfter("0 0 * * *", "America/New_York", Date.UTC(2027, 10, 7, 4, 0))).toBe(Date.UTC(2027, 10, 8, 5, 0))
+    // Fall-back: the first occurrence of an ambiguous local time is used (Europe transitions before the UTC guess).
+    expect(nextCronAfter("30 * * * *", "Europe/Berlin", Date.parse("2027-10-31T00:00:00Z"))).toBe(Date.parse("2027-10-31T00:30:00Z"))
+    expect(nextCronAfter("*/15 * * * *", "Europe/London", Date.parse("2027-10-31T00:00:00Z"))).toBe(Date.parse("2027-10-31T00:15:00Z"))
+    // A second call after the first repeated occurrence finds the second one.
+    expect(nextCronAfter("30 * * * *", "America/New_York", Date.parse("2027-11-07T05:30:00Z"))).toBe(Date.parse("2027-11-07T06:30:00Z"))
+    // Spring-forward: a nonexistent local time is skipped to the next valid day/hour.
+    expect(nextCronAfter("30 2 * * *", "America/New_York", Date.parse("2027-03-14T05:00:00Z"))).toBe(Date.parse("2027-03-15T06:30:00Z"))
+  })
+
+  test("archived projects skip attach workflows and unarchive waits for a valid workspace before resuming", async () => {
+    // Archived attach must not switch the shared checkout into a hold branch.
+    const t1 = await setup("archivedcheckout")
+    const task1 = `${t1.prefix}-1`
+    await cmd(t1.repo, ["switch", "-c", `coord/${task1}`])
+    await t1.service.projectAction(t1.caller, { slug: t1.slug, action: "archive" })
+    const attached1 = await t1.service.projectAction(t1.caller, { slug: t1.slug, action: "attach", wake: false })
+    expect(attached1.archived).toBe(true)
+    expect(attached1.checkoutRecovery).toBeUndefined()
+    expect((await cmd(t1.repo, ["branch", "--show-current"])).trim()).toBe(`coord/${task1}`)
+
+    // Archived attach must not relocate or write bindings into a new workspace.
+    const t = await setup("unarchiveguard")
+    const taskId = `${t.prefix}-1`
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "archive" })
+    await fsp.rm(t.repo, { recursive: true, force: true })
+    const existing = await makeRepo("unarchive-target", { "target.txt": "hi\n" })
+    const archivedAttach = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
+    expect(archivedAttach.archived).toBe(true)
+    expect(archivedAttach.relocation).toBeUndefined()
+    await expect(fsp.stat(path.join(existing, ".opencode", "oc-local-project.md"))).rejects.toThrow()
+    // Unarchive with the old workspace missing reports the problem and does not resume the task.
+    const unarchived = await t.service.projectAction(t.caller, { slug: t.slug, action: "unarchive" })
+    expect(unarchived.ok).toBe(true)
+    expect(unarchived.workspaceProblem).toBeTruthy()
+    expect(unarchived.resumedTasks).toEqual([])
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].status).toBe("In Progress")
+    expect(state.tasks[0].archiveStopped).toBe(true)
+    // The parked task does not block relocation; it is requeued because its old worktree was never moved.
+    const relocated = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
+    expect(relocated.relocation.ok).toBe(true)
+    expect(relocated.relocation.requeuedTasks).toContain(taskId)
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].status).toBe("Queued")
+    expect(state.tasks[0].worker).toBeNull()
+    const unarchivedAgain = await t.service.projectAction(t.caller, { slug: t.slug, action: "unarchive" })
+    expect(unarchivedAgain.ok).toBe(true)
+    expect(unarchivedAgain.workspaceProblem).toBeUndefined()
+  })
+
+  test("add_decision records decisions and non-worker answers respect archive/stop guards", async () => {
+    const t = await setup("decisionguard")
+    const add = await t.service.taskAction(t.caller, { slug: t.slug, action: "add_decision", text: "use approach A" })
+    expect(add.ok).toBe(true)
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.decisions.some((d: any) => d.text === "use approach A")).toBe(true)
+    const taskId = `${t.prefix}-1`
+    state.tasks[0].awaitingOwner = true
+    state.tasks[0].ownerQuestion = "Which color?"
+    state.ownerStop = true
+    await fsp.writeFile(path.join(t.store, "state.json"), JSON.stringify(state, null, 2))
+    const refused = await t.service.taskAction(t.caller, { slug: t.slug, action: "answer", taskId, answer: "blue" })
+    expect(refused.ok).toBe(false)
+    expect(refused.error).toContain("stopped")
+    state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].awaitingOwner).toBe(true)
   })
 })
