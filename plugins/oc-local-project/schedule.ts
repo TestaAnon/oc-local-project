@@ -99,10 +99,20 @@ export function parseCron(expr: string): CronSpec {
 const WEEKDAY_INDEX: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
 let formatterCache = new Map<string, Intl.DateTimeFormat>()
 
-function partsFor(t: number, tz?: string): { minute: number; hour: number; day: number; month: number; dow: number } {
+function partsFor(
+  t: number,
+  tz?: string,
+): { year: number; minute: number; hour: number; day: number; month: number; dow: number } {
   if (tz && (tz.toUpperCase() === "UTC" || tz === "Etc/UTC")) {
     const d = new Date(t)
-    return { minute: d.getUTCMinutes(), hour: d.getUTCHours(), day: d.getUTCDate(), month: d.getUTCMonth() + 1, dow: d.getUTCDay() }
+    return {
+      year: d.getUTCFullYear(),
+      minute: d.getUTCMinutes(),
+      hour: d.getUTCHours(),
+      day: d.getUTCDate(),
+      month: d.getUTCMonth() + 1,
+      dow: d.getUTCDay(),
+    }
   }
   if (tz) {
     let fmt = formatterCache.get(tz)
@@ -123,6 +133,7 @@ function partsFor(t: number, tz?: string): { minute: number; hour: number; day: 
     const get = (type: string) => parts.find((p) => p.type === type)?.value ?? ""
     const hour = Number(get("hour")) % 24
     return {
+      year: Number(get("year")),
       minute: Number(get("minute")),
       hour,
       day: Number(get("day")),
@@ -131,7 +142,43 @@ function partsFor(t: number, tz?: string): { minute: number; hour: number; day: 
     }
   }
   const d = new Date(t)
-  return { minute: d.getMinutes(), hour: d.getHours(), day: d.getDate(), month: d.getMonth() + 1, dow: d.getDay() }
+  return { year: d.getFullYear(), minute: d.getMinutes(), hour: d.getHours(), day: d.getDate(), month: d.getMonth() + 1, dow: d.getDay() }
+}
+
+// Resolve a local wall-clock time in the target timezone to a UTC timestamp, handling DST offsets.
+function wallToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  tz?: string,
+): number {
+  if (!tz) return new Date(year, month - 1, day, hour, minute, 0).getTime()
+  if (tz.toUpperCase() === "UTC" || tz === "Etc/UTC") return Date.UTC(year, month - 1, day, hour, minute, 0)
+  const guess = Date.UTC(year, month - 1, day, hour, minute, 0)
+  const offsetAt = (t: number): number => {
+    const p = partsFor(t, tz)
+    const wall = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, 0)
+    return wall - Math.floor(t / 60000) * 60000
+  }
+  const off1 = offsetAt(guess)
+  let res = guess - off1
+  const off2 = offsetAt(res)
+  if (off2 !== off1) res = guess - off2
+  return res
+}
+
+function addLocalDays(p: { year: number; month: number; day: number }, delta: number): { year: number; month: number; day: number } {
+  const dt = new Date(Date.UTC(p.year, p.month - 1, p.day + delta))
+  return { year: dt.getUTCFullYear(), month: dt.getUTCMonth() + 1, day: dt.getUTCDate() }
+}
+
+function nextLocalMidnight(t: number, tz: string | undefined): number {
+  const p = partsFor(t, tz)
+  const d = addLocalDays(p, 1)
+  const target = tz ? wallToUtc(d.year, d.month, d.day, 0, 0, tz) : new Date(d.year, d.month - 1, d.day, 0, 0, 0).getTime()
+  return target > t ? target : t + 60000
 }
 
 function cronDayMatches(spec: CronSpec, p: { day: number; dow: number }): boolean {
@@ -177,18 +224,20 @@ export function nextCronAfter(expr: string, tz: string | undefined, afterTs: num
     const p = partsFor(t, tz)
     const intoDay = (p.hour * 60 + p.minute) * 60000 + (t % 60000)
     if (!spec.months.has(p.month) || !cronDayMatches(spec, p)) {
-      // Jump near local midnight at the start of the next day instead of scanning its 1,440 minutes.
-      const delta = 86400000 - intoDay
-      t += Math.max(60000, delta)
+      // Jump to the start of the next local calendar day (not a fixed 24h, which DST would misalign).
+      t = nextLocalMidnight(t, tz)
       continue
     }
     if (!spec.hours.has(p.hour)) {
       const nextHour = hours.find((h) => h > p.hour)
       if (nextHour === undefined) {
-        t += Math.max(60000, 86400000 - intoDay)
+        t = nextLocalMidnight(t, tz)
       } else {
-        const delta = (nextHour - p.hour) * 3600000 - p.minute * 60000 - (t % 60000)
-        t += Math.max(60000, delta)
+        const target = tz
+          ? wallToUtc(p.year, p.month, p.day, nextHour, 0, tz)
+          : new Date(p.year, p.month - 1, p.day, nextHour, 0, 0).getTime()
+        if (target > t) t = target
+        else t += Math.max(60000, (nextHour - p.hour) * 3600000 - p.minute * 60000 - (t % 60000))
       }
       continue
     }
@@ -202,7 +251,13 @@ export function nextCronAfter(expr: string, tz: string | undefined, afterTs: num
       t += 60000
       continue
     }
-    t += (nextMin - p.minute) * 60000
+    {
+      const target = tz
+        ? wallToUtc(p.year, p.month, p.day, p.hour, nextMin, tz)
+        : new Date(p.year, p.month - 1, p.day, p.hour, nextMin, 0).getTime()
+      if (target > t) t = target
+      else t += (nextMin - p.minute) * 60000
+    }
   }
   return null
 }

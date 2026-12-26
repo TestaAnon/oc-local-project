@@ -1,6 +1,7 @@
 import fsp from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
+import crypto from "node:crypto"
 import {
   absPath,
   atomicWrite,
@@ -39,6 +40,7 @@ import {
   ensureExclude,
   ensureGitIdentity,
   fetchRef,
+  fetchResolvedCommit,
   fileSize,
   gh,
   git,
@@ -158,6 +160,23 @@ function normalizePr(input: any): PrRef | null {
   return null
 }
 
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms)
+    ;(timer as any).unref?.()
+    p.then(
+      (v) => {
+        clearTimeout(timer)
+        resolve(v)
+      },
+      (e) => {
+        clearTimeout(timer)
+        reject(e)
+      },
+    )
+  })
+}
+
 function pathInList(list: string[], p: string): boolean {
   return list.some((x) => samePath(x, p))
 }
@@ -202,6 +221,23 @@ function setPendingInitialCommit(
   }
   const remaining = allPendingInitialCommits({ ...state, pendingInitialCommit: null } as ProjectState)
   state.pendingInitialCommit = remaining.length > 0 ? remaining[remaining.length - 1] : null
+}
+
+function clearPendingInitialCommitsUnder(state: ProjectState, root: string): boolean {
+  let changed = false
+  for (const [key, entry] of Object.entries(state.pendingInitialCommits ?? {})) {
+    if (entry && pathWithin(entry.repo, root)) {
+      delete state.pendingInitialCommits![key]
+      changed = true
+    }
+  }
+  if (state.pendingInitialCommit && pathWithin(state.pendingInitialCommit.repo, root)) {
+    state.pendingInitialCommit = null
+    changed = true
+  }
+  const remaining = allPendingInitialCommits({ ...state, pendingInitialCommit: state.pendingInitialCommit } as ProjectState)
+  state.pendingInitialCommit = remaining.length > 0 ? remaining[remaining.length - 1] : null
+  return changed
 }
 
 function lastAssistantText(messages: any[]): string {
@@ -344,7 +380,7 @@ export class ProjectService {
   async notifySession(sessionID: string | null | undefined, text: string, description: string): Promise<{ ok: boolean; error?: string }> {
     if (!sessionID) return { ok: false, error: "no coordinator session is recorded" }
     try {
-      const info = await this.ctx.session.get({ sessionID })
+      const info = await withTimeout(this.ctx.session.get({ sessionID }), 20_000, "session lookup")
       if (!info) return { ok: false, error: `coordinator session ${sessionID} was not found` }
       if ((info as any).archived === true || info?.time?.archived) return { ok: false, error: `coordinator session ${sessionID} is archived` }
     } catch (err: any) {
@@ -352,7 +388,7 @@ export class ProjectService {
     }
     try {
       // One call with the default delivery. Retrying with a different delivery after an ambiguous failure could duplicate the wake.
-      await this.ctx.session.synthetic({ sessionID, text, description })
+      await withTimeout(this.ctx.session.synthetic({ sessionID, text, description }), 20_000, "synthetic wake")
       return { ok: true }
     } catch (err: any) {
       return { ok: false, error: String(err?.message ?? err) }
@@ -446,9 +482,31 @@ export class ProjectService {
 
   private async withTaskOp<T>(slug: string, taskId: string, fn: () => Promise<T>): Promise<T> {
     const store = storePaths(this.dataDir, slug)
-    const safeId = String(taskId || "_").replace(/[^A-Za-z0-9_.-]/g, "_")
+    // Task ids are case-insensitive in lookups, so the lock name must be too (including on case-sensitive filesystems).
+    const safeId = String(taskId || "_").trim().toLowerCase().replace(/[^a-z0-9_.-]/g, "_")
     const lockPath = path.join(store.dir, `.task-${safeId}.op.lock`)
     return withFileLock(lockPath, fn, { timeoutMs: 5 * 60_000, staleMs: 180_000 })
+  }
+
+  private async withRepoOp<T>(repo: string, fn: () => Promise<T>): Promise<T> {
+    const canonical = process.platform === "win32" ? absPath(repo).toLowerCase() : absPath(repo)
+    const hash = crypto.createHash("sha1").update(canonical).digest("hex")
+    const lockPath = path.join(projectsRoot(this.dataDir), ".repo-locks", `${hash}.lock`)
+    return withFileLock(lockPath, fn, { timeoutMs: 5 * 60_000, staleMs: 180_000 })
+  }
+
+  private markChildrenForRetargetLocked(state: ProjectState, parent: TaskRecord, baseRef: string | null, remote: string | null, now: number): string[] {
+    const children: string[] = []
+    for (const child of state.tasks) {
+      if (child.id === parent.id || child.parentId !== parent.id) continue
+      if (child.status === "Done" || child.status === "Canceled") continue
+      child.retargetPending = true
+      child.retargetBaseRef = baseRef ?? child.retargetBaseRef ?? null
+      child.retargetRemote = remote
+      child.updatedAt = now
+      children.push(child.id)
+    }
+    return children
   }
 
   private async readUserPreferences(): Promise<{ path: string; exists: boolean; lines: string[] }> {
@@ -561,6 +619,7 @@ export class ProjectService {
   private async releaseHoldBranchLocked(state: ProjectState, store: StorePaths, task: TaskRecord): Promise<{ released: boolean; message?: string }> {
     if (!task.holdBranch) return { released: false }
     const repo = task.repo
+    return this.withRepoOp(repo, async () => {
     const hold = task.holdBranch
     const shared = await statusPorcelain(repo)
     if (!shared.ok || shared.paths.length > 0) {
@@ -590,6 +649,7 @@ export class ProjectService {
     if (!del.ok) return { released: false, message: `hold branch ${hold} remains: ${del.message}` }
     task.holdBranch = null
     return { released: true }
+    })
   }
 
   private async writeProjectDocs(store: StorePaths, state: ProjectState, updateText?: string): Promise<void> {
@@ -607,11 +667,9 @@ export class ProjectService {
       if (!nameWithOwner) return { ok: false, message: `could not determine the GitHub repository for ${repo} with gh repo view` }
       const remote = await resolveRemoteForOwner(repo, nameWithOwner)
       if (!remote) return { ok: false, message: `no local git remote in ${repo} matches GitHub repository ${nameWithOwner}` }
-      const fetched = await fetchRef(repo, `pull/${startPr}/head`, remote)
-      if (!fetched.ok) return { ok: false, message: `fetching PR #${startPr} head from ${remote} failed: ${(fetched.stderr || fetched.stdout || fetched.error || "").trim()}` }
-      const sha = await resolveCommit(repo, "FETCH_HEAD")
-      if (!sha) return { ok: false, message: `PR #${startPr} head did not resolve to a commit` }
-      return { ok: true, start: sha }
+      const fetched = await fetchResolvedCommit(repo, remote, `pull/${startPr}/head`)
+      if (!fetched.ok) return { ok: false, message: `fetching PR #${startPr} head failed: ${fetched.error}` }
+      return { ok: true, start: fetched.sha }
     }
     return { ok: true, start: start || "HEAD" }
   }
@@ -639,6 +697,7 @@ export class ProjectService {
     task: TaskRecord,
     repo: string,
   ): Promise<{ ok: true; holdBranch?: string; sharedBranch?: string } | { ok: false; paths?: string[]; error: string }> {
+    return this.withRepoOp(repo, async () => {
     const st = await statusPorcelain(repo)
     if (!st.ok) return { ok: false, error: `git status failed in ${repo}: ${st.error ?? "unknown error"}` }
     if (st.paths.length > 0) {
@@ -675,6 +734,7 @@ export class ProjectService {
     if (shared) task.sharedBranch = shared
     task.updatedAt = Date.now()
     return { ok: true, holdBranch: hold, sharedBranch: shared }
+    })
   }
 
   // ---------------------------------------------------------------------
@@ -865,7 +925,7 @@ export class ProjectService {
           gitWarning = idRes.message ?? "git identity check failed"
           state.gitError = gitWarning
         } else if (idRes.identity && (idRes.identity.setName || idRes.identity.setEmail) && state.overnight?.planFile) {
-          await this.noteGitIdentityInPlan(store, state, idRes.identity)
+          await this.noteGitIdentityInPlan(store, state, idRes.identity, workspace)
         }
       }
       await withFileLock(store.lock, async () => {
@@ -902,15 +962,23 @@ export class ProjectService {
     })
   }
 
-  private async noteGitIdentityInPlan(store: StorePaths, state: ProjectState, identity: { name: string; email: string; setName: boolean; setEmail: boolean }): Promise<void> {
+  private async noteGitIdentityInPlan(
+    store: StorePaths,
+    state: ProjectState,
+    identity: { name: string; email: string; setName: boolean; setEmail: boolean },
+    repo: string,
+  ): Promise<void> {
     const plan = state.overnight?.planFile
     if (!plan) return
     const file = path.isAbsolute(plan) ? plan : path.join(store.dir, plan)
     try {
       if (!(await exists(file))) return
       const before = (await readText(file)) ?? ""
-      const line = `\n- Git identity recorded by the plugin: name \`${identity.name}\`${identity.setName ? " (set)" : ""}, email \`${identity.email}\`${identity.setEmail ? " (set)" : ""}.\n`
-      if (!before.includes("Git identity recorded by the plugin")) await fsp.appendFile(file, line, "utf8")
+      const repoLabel = toPosix(absPath(repo))
+      const marker = `for \`${repoLabel}\``
+      if (before.includes(marker)) return
+      const line = `\n- Git identity recorded by the plugin ${marker}: name \`${identity.name}\`${identity.setName ? " (set)" : ""}, email \`${identity.email}\`${identity.setEmail ? " (set)" : ""}.\n`
+      await fsp.appendFile(file, line, "utf8")
     } catch {}
   }
 
@@ -923,30 +991,46 @@ export class ProjectService {
     return null
   }
 
-  private async chooseRelocatedWorkspace(state: ProjectState, preferred?: string): Promise<string | null> {
+  private async chooseRelocatedWorkspace(state: ProjectState, store: StorePaths, preferred?: string): Promise<{ path?: string; error?: string }> {
     const home = os.homedir()
-    const usable = async (candidate: string): Promise<boolean> => {
-      if (!candidate || samePath(candidate, home)) return false
-      if (/^[a-z]:[\\/]?$/i.test(candidate) || candidate === path.parse(candidate).root) return false
+    const suitability = async (candidate: string): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      if (!candidate) return { ok: false, reason: "path is empty" }
+      if (samePath(candidate, home)) return { ok: false, reason: "it is the user's home directory" }
+      if (/^[a-z]:[\\/]?$/i.test(candidate) || candidate === path.parse(candidate).root) return { ok: false, reason: "it is a filesystem root" }
       if (await exists(candidate)) {
-        if (!(await isDirectory(candidate))) return false
-        const entries = await fsp.readdir(candidate).catch(() => ["?"])
-        if (entries.length > 0) return false
+        if (!(await isDirectory(candidate))) return { ok: false, reason: "it exists and is not a directory" }
+        const existingBinding = await readText(bindingPath(candidate))
+        if (existingBinding !== null && !bindingNamesStore(existingBinding, store.dir, state.slug)) {
+          return { ok: false, reason: "its binding file names another project" }
+        }
       }
-      return true
+      return { ok: true }
     }
     if (preferred && String(preferred).trim()) {
       const p = absPath(String(preferred))
-      if (await usable(p)) return p
+      const check = await suitability(p)
+      if (!check.ok) return { error: `The requested newWorkspace ${p} cannot be used: ${check.reason}.` }
+      return { path: p }
     }
     const base = path.join(home, "projects")
     let n = 0
     while (n < 1000) {
       const candidate = absPath(path.join(base, n === 0 ? state.slug : `${state.slug}-${n + 1}`))
-      if (await usable(candidate)) return candidate
-      n++
+      const check = await suitability(candidate)
+      if (!check.ok) {
+        n++
+        continue
+      }
+      if (await exists(candidate)) {
+        const entries = await fsp.readdir(candidate).catch(() => ["?"])
+        if (entries.length > 0) {
+          n++
+          continue
+        }
+      }
+      return { path: candidate }
     }
-    return null
+    return { error: "could not choose a valid replacement workspace" }
   }
 
   private async relocateWorkspaceLocked(
@@ -957,8 +1041,22 @@ export class ProjectService {
     const problem = await this.workspaceProblem(state, store.dir)
     if (!problem) return { ok: true, from: state.workspace, to: state.workspace }
     const oldWorkspace = state.workspace
-    const newWorkspace = await this.chooseRelocatedWorkspace(state, preferred)
-    if (!newWorkspace) return { ok: false, from: oldWorkspace, reason: problem, error: "could not choose a valid replacement workspace" }
+    // Relocating rewrites paths; doing that while work is still active in the old workspace would point its
+    // checkout and worker done file at files that were never moved. Wait until active tasks are finished.
+    const blockingTasks = state.tasks.filter(
+      (t) => (t.status === "In Progress" || t.status === "For Review") && (t.checkout || t.branch || t.worker),
+    )
+    if (blockingTasks.length > 0) {
+      return {
+        ok: false,
+        from: oldWorkspace,
+        reason: problem,
+        error: `The workspace is invalid (${problem}), but relocation waits for active tasks: ${blockingTasks.map((t) => `${t.id} (${t.status})`).join(", ")}. Finish or cancel them (or merge/move their work) and run an owner turn again.`,
+      }
+    }
+    const choice = await this.chooseRelocatedWorkspace(state, store, preferred)
+    if (choice.error || !choice.path) return { ok: false, from: oldWorkspace, reason: problem, error: choice.error ?? "could not choose a valid replacement workspace" }
+    const newWorkspace = choice.path
     await ensureDir(newWorkspace)
     let top = (await isGitCheckout(newWorkspace)) ? await gitToplevel(newWorkspace) : null
     if (!top || !samePath(top, newWorkspace)) {
@@ -978,18 +1076,16 @@ export class ProjectService {
     state.workspace = newWorkspace
     state.gitError = null
     for (const task of state.tasks) {
-      if (samePath(task.repo, oldWorkspace)) task.repo = newWorkspace
-      if (task.checkout && pathWithin(task.checkout, oldWorkspace)) task.checkout = rewrite(task.checkout)
+      const open = task.status === "Queued" || task.status === "In Progress" || task.status === "For Review"
+      if (open && samePath(task.repo, oldWorkspace)) task.repo = newWorkspace
       if (task.status === "Queued") task.checkout = null
       task.checkoutBlocker = null
-      if (task.worker) {
-        if (task.worker.doneFile) task.worker.doneFile = rewrite(task.worker.doneFile)!
-      }
+      if (task.pr?.repo && pathWithin(task.pr.repo, oldWorkspace)) task.pr = { ...task.pr, repo: undefined }
       task.updatedAt = Date.now()
     }
-    if (state.pendingInitialCommit && samePath(state.pendingInitialCommit.repo, oldWorkspace)) {
-      setPendingInitialCommit(state, oldWorkspace, null)
-    }
+    // Nothing was physically moved: worktrees and worker done files under the old workspace keep their real
+    // paths, and pending initial-commit approvals for the old workspace are stale.
+    clearPendingInitialCommitsUnder(state, oldWorkspace)
     // Update path text in owner-editable store files.
     const textFiles: string[] = [store.preferences]
     for (const sub of ["principles", "docs", "internal"]) {
@@ -1033,6 +1129,8 @@ export class ProjectService {
       })
     } else if (!idRes.ok) {
       state.gitError = idRes.message ?? "git identity check failed in the relocated workspace"
+    } else if (idRes.identity && (idRes.identity.setName || idRes.identity.setEmail)) {
+      await this.noteGitIdentityInPlan(store, state, idRes.identity, newWorkspace)
     }
     await this.writeProjectDocs(store, state, `${dateString()} — workspace relocated from ${oldPosix} to ${newPosix} (${problem}).`)
     const bindings = await writeAllBindings(store.dir, state)
@@ -1060,11 +1158,10 @@ export class ProjectService {
             if (rec.ok) checkoutRecovery.push({ taskId: task.id, action: "hold-created", holdBranch: rec.holdBranch ?? null })
             else checkoutRecovery.push({ taskId: task.id, action: "checkout-blocked", paths: rec.paths ?? [], error: rec.error })
           } else if (task.checkoutBlocker) {
-            const st = await statusPorcelain(task.repo)
-            if (st.ok && st.paths.length === 0) {
-              task.checkoutBlocker = null
-              checkoutRecovery.push({ taskId: task.id, action: "checkout-cleared" })
-            }
+            // The task branch is no longer checked out in the shared checkout, so the blocker is resolved even if
+            // unrelated dirty files remain there.
+            task.checkoutBlocker = null
+            checkoutRecovery.push({ taskId: task.id, action: "checkout-cleared" })
           }
         }
       }
@@ -1145,7 +1242,8 @@ export class ProjectService {
       for (const t of (result as any).tasks ?? []) {
         const w = t.worker
         if (t.status !== "In Progress" || !w || !w.sessionID) continue
-        if (w.status !== "starting" && w.status !== "running") continue
+        const staleFinishing = w.status === "finishing" && Date.now() - (w.finishingSince ?? 0) > 60_000
+        if (w.status !== "starting" && w.status !== "running" && !staleFinishing) continue
         try {
           const info = await this.ctx.session.get({ sessionID: w.sessionID })
           const idleAt = info?.time?.idle
@@ -1256,6 +1354,9 @@ export class ProjectService {
         const state = storePaths(this.dataDir, slug)
         if (await exists(state.state)) return { ok: false, error: `Project '${slug}' already uses state.json; use attach instead of import.` }
         return { ok: false, error: `No legacy project store (project.json without state.json) was found for '${slug}'.` }
+      }
+      if (!String(legacyProject?.workspace ?? "").trim()) {
+        return { ok: false, error: `Legacy project.json in ${legacyDir} has no workspace recorded; add its workspace path before importing.` }
       }
       const oldStoreDir = legacyDir
       let finalDir = storePaths(this.dataDir, slug).dir
@@ -1663,6 +1764,7 @@ export class ProjectService {
       const content = await readText(b)
       if (content !== null && bindingNamesStore(content, store.dir, state.slug)) await fsp.rm(b, { force: true }).catch(() => {})
       state.extraWorkspaces.splice(idx, 1)
+      clearPendingInitialCommitsUnder(state, repo)
       await this.writeProjectDocs(store, state)
       return { ok: true, extraWorkspaces: state.extraWorkspaces }
     })
@@ -1926,6 +2028,8 @@ export class ProjectService {
     const text = String(args.text ?? args.decision ?? "").trim()
     if (!text) return { ok: false, error: "text is required." }
     return this.withProject(slug, async (state, store) => {
+      if (st.archived) return { ok: false, error: "The project is archived. Unarchive it before answering." }
+      if (st.ownerStop) return { ok: false, error: "The project is stopped. Continue it before answering." }
       state.decisions = state.decisions ?? []
       state.decisions.push({ at: Date.now(), text })
       await this.writeProjectDocs(store, state)
@@ -2075,7 +2179,7 @@ export class ProjectService {
         setPendingInitialCommit(state, repo, null)
       }
       if (idRes.ok && idRes.identity && (idRes.identity.setName || idRes.identity.setEmail) && state.overnight?.inEffect) {
-        await this.noteGitIdentityInPlan(store, state, idRes.identity)
+        await this.noteGitIdentityInPlan(store, state, idRes.identity, repo)
       }
 
       const startInfo = await this.prepareWorktreeStart(repo, args.startPr !== undefined ? Number(args.startPr) : undefined, args.start)
@@ -2228,6 +2332,14 @@ export class ProjectService {
       task.stoppedByOwner = false
       await this.writeProjectDocs(store, state, `${dateString()} — ${task.id} worker ${workerName} started.`)
 
+      // Remove any stale done line before delivering the kickoff, so a fast new result is never treated as stale.
+      const staleDone = await this.readDoneFile(doneFile)
+      if (staleDone) {
+        await fsp.rm(doneFile, { force: true }).catch(() => {})
+        worker.supersededLine = staleDone
+      }
+      worker.handledLine = null
+      worker.pending = null
       try {
         await this.ctx.session.prompt({ sessionID: child.id, text: kickoff, delivery: "steer" })
       } catch (err: any) {
@@ -2239,13 +2351,13 @@ export class ProjectService {
         return { ok: false, code: "spawn_failed", error: `could not start worker: ${String(err?.message ?? err)}` }
       }
       worker.status = "running"
-      const staleDone = await this.readDoneFile(doneFile)
-      if (staleDone) {
-        await fsp.rm(doneFile, { force: true }).catch(() => {})
-        worker.supersededLine = staleDone
+      worker.runningSince = Date.now()
+      if (task.retargetPending) {
+        task.retargetPending = false
+        if (task.retargetBaseRef) task.pr = { ...(task.pr ?? {}), baseRef: task.retargetBaseRef }
+        task.retargetBaseRef = null
+        task.retargetRemote = null
       }
-      worker.handledLine = null
-      worker.pending = null
       task.updatedAt = Date.now()
       await this.writeProjectDocs(store, state, `${dateString()} — ${task.id} worker ${workerName} running.`)
       return {
@@ -2277,6 +2389,10 @@ export class ProjectService {
   }
 
   private async steerWorker(caller: Caller, slug: string, args: any): Promise<ToolResult> {
+    return this.withTaskOp(slug, String(args?.taskId ?? "_"), () => this.steerWorkerInner(caller, slug, args))
+  }
+
+  private async steerWorkerInner(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const taskId = String(args.taskId ?? "")
     const kind = ["corrective", "resume", "answer"].includes(String(args.kind)) ? String(args.kind) : "corrective"
     const message = String(args.message ?? "").trim()
@@ -2312,9 +2428,13 @@ export class ProjectService {
       const now = Date.now()
       const nextRedirects = kind === "corrective" ? (shouldReplace ? 0 : worker.redirects + 1) : shouldReplace ? 0 : worker.redirects
       const workerName = shouldReplace ? this.nextWorkerName(state, task, args.workerName) : worker.name
+      const retargetBase = task.retargetBaseRef ?? null
+      const retargetRemote = task.retargetRemote ?? null
       const retargetNote =
-        task.retargetPending && task.retargetBaseRef
-          ? `\n\nParent pull request merged. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: run \`git fetch origin "${task.retargetBaseRef}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : ""}. Work in your existing checkout; do not create another worktree.`
+        task.retargetPending && retargetBase
+          ? retargetRemote
+            ? `\n\nParent task merged. Retarget this child branch to base branch \`${retargetBase}\`: run \`git fetch ${retargetRemote} "${retargetBase}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : ""}. Work in your existing checkout; do not create another worktree.`
+            : `\n\nParent task was merged locally. Retarget this child branch to base branch \`${retargetBase}\`: merge the local base branch \`${retargetBase}\` into your branch (for example \`git merge ${retargetBase}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : ""}. Work in your existing checkout; do not create another worktree.`
           : ""
       const promptMessage = message + retargetNote
 
@@ -2389,6 +2509,7 @@ export class ProjectService {
           task.retargetPending = false
           if (task.retargetBaseRef) task.pr = { ...(task.pr ?? {}), baseRef: task.retargetBaseRef }
           task.retargetBaseRef = null
+          task.retargetRemote = null
         }
         task.updatedAt = now
         let kickoff: string
@@ -2424,6 +2545,16 @@ export class ProjectService {
             oldWorkerStopped: Boolean(oldSnap && oldSnap.status === "stopped"),
           }
         }
+        // A fresh worker must never inherit the previous worker's done line: clear it before delivering the prompt.
+        const staleDone = await this.readDoneFile(doneFile)
+        if (staleDone) {
+          await fsp.rm(doneFile, { force: true }).catch(() => {})
+          newWorker.supersededLine = staleDone
+        } else if (oldHandled && !newWorker.supersededLine) {
+          newWorker.supersededLine = oldHandled
+        }
+        newWorker.handledLine = null
+        newWorker.pending = null
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} worker replaced by ${workerName}.`)
         try {
           await this.ctx.session.prompt({ sessionID: child.id, text: kickoff, delivery: "steer" })
@@ -2447,18 +2578,8 @@ export class ProjectService {
           }
         }
         newWorker.status = "running"
+        newWorker.runningSince = Date.now()
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} replacement ${workerName} running.`)
-        // A fresh worker must never inherit the previous worker's done line, even one the coordinator had not handled yet.
-        const staleDone = await this.readDoneFile(doneFile)
-        if (staleDone) {
-          await fsp.rm(doneFile, { force: true }).catch(() => {})
-          newWorker.supersededLine = staleDone
-        } else if (oldHandled && !newWorker.supersededLine) {
-          newWorker.supersededLine = oldHandled
-        }
-        newWorker.handledLine = null
-        newWorker.pending = null
-        await this.writeProjectDocs(store, state)
         return {
           ok: true,
           replaced: true,
@@ -2485,9 +2606,13 @@ export class ProjectService {
       } catch (err: any) {
         return { ok: false, error: `steer failed before delivery: could not archive old report: ${String(err?.message ?? err)}` }
       }
+      // Supersede the old done line before delivery so a fast new result written during/after the prompt is kept.
+      const scratch = { ...worker } as WorkerRecord
+      const sup = await this.supersedeDoneFile(scratch, oldHandled)
       try {
         await this.ctx.session.prompt({ sessionID: worker.sessionID, text: prompt, delivery: "steer" })
       } catch (err: any) {
+        if (sup.deleted && sup.line) await writeFileEnsured(doneFile, `${sup.line}\n`).catch(() => {})
         await this.restoreReport(archived)
         if (kind !== "corrective") {
           // Unreachable worker on a resume/answer: fall back to a fresh worker.
@@ -2496,14 +2621,13 @@ export class ProjectService {
         return { ok: false, error: `steer failed: ${String(err?.message ?? err)}` }
       }
       try {
-        const scratch = { ...worker } as WorkerRecord
-        const sup = await this.supersedeDoneFile(scratch, oldHandled)
         worker.handledLine = scratch.handledLine
         worker.supersededLine = scratch.supersededLine
         worker.pending = null
         worker.attempt = token
         worker.redirects = nextRedirects
         worker.status = "running"
+        worker.runningSince = Date.now()
         worker.completedAt = undefined
         worker.stoppedReason = undefined
         worker.report = undefined
@@ -2522,6 +2646,7 @@ export class ProjectService {
           task.retargetPending = false
           if (task.retargetBaseRef) task.pr = { ...(task.pr ?? {}), baseRef: task.retargetBaseRef }
           task.retargetBaseRef = null
+          task.retargetRemote = null
         }
         task.updatedAt = now
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} steered (attempt ${token}, redirects ${nextRedirects}).`)
@@ -2551,7 +2676,7 @@ export class ProjectService {
     })
 
     if (decision && (decision as any).fallbackReplace) {
-      return this.steerWorker(caller, slug, { ...args, replace: true })
+      return this.steerWorkerInner(caller, slug, { ...args, replace: true })
     }
     return decision as ToolResult
   }
@@ -2905,7 +3030,7 @@ export class ProjectService {
           "completed",
           "-a",
           "--limit",
-          "20",
+          "100",
           "--json",
           "databaseId,status,conclusion,headSha,workflowName,event,createdAt",
         ]
@@ -2924,17 +3049,26 @@ export class ProjectService {
           firstError = firstError ?? `gh run list for workflow '${workflow}' returned non-JSON output`
           continue
         }
-        if (!Array.isArray(runs)) continue
+        if (!Array.isArray(runs)) {
+          unclassifiedWorkflows.add(wfKey)
+          firstError = firstError ?? `gh run list for workflow '${workflow}' returned a non-array JSON value`
+          continue
+        }
         const candidates = runs.filter(
           (r) =>
             String(r?.headSha ?? "").toLowerCase() === baseSha.toLowerCase() &&
             String(r?.status ?? "").toLowerCase() === "completed" &&
             !["cancelled", "skipped"].includes(String(r?.conclusion ?? "").toLowerCase()) &&
-            (events.size === 0 || !r?.event || events.has(String(r.event))),
+            (events.size === 0 || (Boolean(r?.event) && events.has(String(r.event)))),
         )
+        const inspected = candidates.slice(0, 25)
+        if (candidates.length > inspected.length) {
+          unclassifiedWorkflows.add(wfKey)
+          firstError = firstError ?? `workflow '${workflow}' has ${candidates.length} completed runs on the base commit; only the first ${inspected.length} were inspected`
+        }
         // Inspect every completed run of this workflow on the exact base commit (not just the latest one):
         // workflows with several triggers can have different job sets on the same commit.
-        for (const run of candidates.slice(0, 6)) {
+        for (const run of inspected) {
           if (!run?.databaseId) continue
           const view = await this.runGh(repo, ["run", "view", String(run.databaseId), "--json", "jobs"])
           if (!view.ok) {
@@ -2972,30 +3106,62 @@ export class ProjectService {
       const wanted = new Set(externalNames.map((n) => n.toLowerCase()))
       try {
         const [owner, name] = ownerName.split("/")
-        const runsRes = await this.runGh(repo, ["api", `repos/${owner}/${name}/commits/${baseSha}/check-runs?per_page=100`])
+        const flattenPages = (raw: any, key: string): any[] => {
+          const out: any[] = []
+          const visit = (x: any) => {
+            if (Array.isArray(x)) {
+              for (const item of x) visit(item)
+            } else if (x && typeof x === "object") {
+              if (Array.isArray(x[key])) out.push(...x[key])
+              else out.push(x)
+            }
+          }
+          visit(raw)
+          return out
+        }
+        const runsRes = await this.runGh(repo, ["api", "--paginate", "--slurp", `repos/${owner}/${name}/commits/${baseSha}/check-runs?per_page=100`])
         if (!runsRes.ok) {
           for (const n of externalNames) unclassifiedExternal.add(n.toLowerCase())
           firstError = firstError ?? `base check-runs lookup failed: ${(runsRes.stderr || runsRes.stdout || runsRes.error || "").trim()}`
         } else {
-          const data = JSON.parse(runsRes.stdout.trim() || "{}")
-          for (const run of data?.check_runs ?? []) {
-            const n = String(run?.name ?? "").trim().toLowerCase()
-            if (!wanted.has(n)) continue
-            if (failedConclusions.has(String(run?.conclusion ?? "").toLowerCase())) {
-              keys.add(`::${n}`)
-              names.push(String(run?.name ?? ""))
+          let parsed: any
+          try {
+            parsed = JSON.parse(runsRes.stdout.trim() || "[]")
+          } catch (err: any) {
+            parsed = null
+            firstError = firstError ?? `base check-runs output was not JSON: ${String(err?.message ?? err)}`
+          }
+          if (parsed === null) {
+            for (const n of externalNames) unclassifiedExternal.add(n.toLowerCase())
+          } else {
+            for (const run of flattenPages(parsed, "check_runs")) {
+              const n = String(run?.name ?? "").trim().toLowerCase()
+              if (!wanted.has(n)) continue
+              if (failedConclusions.has(String(run?.conclusion ?? "").toLowerCase())) {
+                keys.add(`::${n}`)
+                names.push(String(run?.name ?? ""))
+              }
             }
           }
         }
-        const statusRes = await this.runGh(repo, ["api", `repos/${owner}/${name}/commits/${baseSha}/statuses?per_page=100`])
+        const statusRes = await this.runGh(repo, ["api", "--paginate", "--slurp", `repos/${owner}/${name}/commits/${baseSha}/statuses?per_page=100`])
         if (statusRes.ok) {
-          const statuses = JSON.parse(statusRes.stdout.trim() || "[]")
-          for (const st of Array.isArray(statuses) ? statuses : []) {
-            const n = String(st?.context ?? "").trim().toLowerCase()
-            if (!wanted.has(n)) continue
-            if (["failure", "error"].includes(String(st?.state ?? "").toLowerCase())) {
-              keys.add(`::${n}`)
-              names.push(String(st?.context ?? ""))
+          let statuses: any[] | null = null
+          try {
+            statuses = flattenPages(JSON.parse(statusRes.stdout.trim() || "[]"), "statuses")
+          } catch (err: any) {
+            firstError = firstError ?? `base commit statuses output was not JSON: ${String(err?.message ?? err)}`
+          }
+          if (statuses === null) {
+            for (const n of externalNames) unclassifiedExternal.add(n.toLowerCase())
+          } else {
+            for (const st of statuses) {
+              const n = String(st?.context ?? "").trim().toLowerCase()
+              if (!wanted.has(n)) continue
+              if (["failure", "error"].includes(String(st?.state ?? "").toLowerCase())) {
+                keys.add(`::${n}`)
+                names.push(String(st?.context ?? ""))
+              }
             }
           }
         } else {
@@ -3180,6 +3346,48 @@ export class ProjectService {
     const viewHead = String(view.data.headRefOid ?? "")
     const isDraft = Boolean(view.data.isDraft)
     if (prState !== "OPEN") {
+      if (prState === "MERGED") {
+        // The PR may have landed after being queued, or been merged by the owner outside the plugin. Record the
+        // merge and retarget children exactly as a plugin-driven merge would, then stop the watch.
+        const observedOwner = await this.repoSlug(repo)
+        const observedRemote = observedOwner ? await resolveRemoteForOwner(repo, observedOwner) : null
+        const parsedMergedAt = view.data.mergedAt ? Date.parse(String(view.data.mergedAt)) : NaN
+        const mergedAt = Number.isFinite(parsedMergedAt) ? parsedMergedAt : Date.now()
+        const post = await this.withProject(slug, async (state, store) => {
+          const task = this.taskById(state, task0.id)
+          if (!task) return { watches: [] as string[], children: [] as string[] }
+          const r = await this.removePrWatchesForTaskLocked(state, task.id)
+          task.pr = {
+            ...(task.pr ?? {}),
+            number: prNum,
+            mergedAt: task.pr?.mergedAt ?? mergedAt,
+            repo: task.pr?.repo || repo,
+            baseRef: baseRef || task.pr?.baseRef,
+          }
+          task.mergeBaseBranch = baseRef || task.mergeBaseBranch || null
+          task.updatedAt = Date.now()
+          const children = this.markChildrenForRetargetLocked(state, task, baseRef || task.mergeBaseBranch || null, observedRemote, Date.now())
+          await this.writeProjectDocs(
+            store,
+            state,
+            `${dateString()} — PR #${prNum} is MERGED (observed during sync); task ${task.id} recorded as merged.`,
+          )
+          return { watches: r, children }
+        })
+        return {
+          ok: true,
+          action: "merged",
+          merged: true,
+          prState,
+          pr: prNum,
+          taskId: task0.id,
+          head: viewHead,
+          baseRef: baseRef || null,
+          removedWatches: post.watches,
+          childrenMarkedForRetarget: post.children,
+          message: `PR #${prNum} is MERGED. Recorded the merge, removed keep-ready watches${post.children.length ? `, and marked child task(s) ${post.children.join(", ")} for retargeting` : ""}.`,
+        }
+      }
       const removed = await this.withProject(slug, async (state, store) => {
         const r = await this.removePrWatchesForTaskLocked(state, task0.id)
         if (r.length) await this.writeProjectDocs(store, state, `${dateString()} — PR #${prNum} is ${prState}; keep-ready watch stopped.`)
@@ -3217,17 +3425,14 @@ export class ProjectService {
     if (!remote) {
       return { ok: false, error: `no local git remote in ${repo} matches GitHub repository ${ownerName}; add or rename a remote (for example origin or upstream) that points at it` }
     }
-    const baseFetch = await fetchRef(repo, baseRef, remote)
-    if (!baseFetch.ok) return { ok: false, error: `git fetch ${remote} ${baseRef} failed: ${(baseFetch.stderr || baseFetch.stdout || baseFetch.error || "").trim()}` }
-    const base = await resolveCommit(repo, "FETCH_HEAD")
-    if (!base) return { ok: false, error: `base ref ${baseRef} did not resolve to a commit after fetch from ${remote}.` }
-    let head: string | null = null
-    const headFetch = await fetchRef(repo, `pull/${prNum}/head`, remote)
-    if (headFetch.ok) head = await resolveCommit(repo, "FETCH_HEAD")
+    const baseFetch = await fetchResolvedCommit(repo, remote, baseRef)
+    if (!baseFetch.ok) return { ok: false, error: baseFetch.error }
+    const base = baseFetch.sha
+    const headFetch = await fetchResolvedCommit(repo, remote, `pull/${prNum}/head`)
+    let head: string | null = headFetch.ok ? headFetch.sha : null
     if (!head) head = (await resolveCommit(repo, viewHead)) ?? null
     if (!head) {
-      const fetchError = headFetch.ok ? "fetch succeeded but no commit resolved" : (headFetch.stderr || headFetch.stdout || headFetch.error || "").trim()
-      return { ok: false, error: `PR #${prNum} head ${viewHead} did not resolve locally after fetching from ${remote}: ${fetchError}` }
+      return { ok: false, error: `PR #${prNum} head ${viewHead} did not resolve locally after fetching from ${remote}: ${headFetch.ok ? "no commit resolved" : headFetch.error}` }
     }
 
     const mergeTree = await git(repo, ["merge-tree", "--write-tree", base, head], { timeoutMs: 120000 })
@@ -3284,7 +3489,7 @@ export class ProjectService {
       const replace = Boolean((prep as any).replace)
       let msg = "The pull request has a merge conflict with the fetched base. Merge the fetched base into your branch, regenerate generated files instead of hand-merging them, rerun the checks the merge touched, and push. Push the merge commit (or the updated head) after resolving the conflict."
       if (replace) msg = `${msg} This replaces the previous worker; continue on the same branch and finish the conflict fix.`
-      const steerRes = await this.steerWorker(caller, slug, { slug, taskId: task0.id, kind: "corrective", message: msg, replace, workerName: args.workerName })
+      const steerRes = await this.steerWorkerInner(caller, slug, { slug, taskId: task0.id, kind: "corrective", message: msg, replace, workerName: args.workerName })
       if (!steerRes.ok) return { ok: false, error: steerRes.error ?? "steer failed", conflict: true, head, base, steer: steerRes }
       const updated = await this.withProject(slug, async (state, store) => {
         const task = this.taskById(state, task0.id)
@@ -3521,7 +3726,7 @@ export class ProjectService {
     const message =
       `The pull request checks are not ready. ${pieces.join(" ")} Fix the failures, push the update, and reply on the unresolved review threads as the PR author or the authenticated account where appropriate.` +
       (replace ? " This replaces the previous worker; continue on the same branch and finish the fix." : "")
-    const steerRes = await this.steerWorker(caller, slug, { slug, taskId, kind: "corrective", message, replace, workerName: extra.workerName })
+    const steerRes = await this.steerWorkerInner(caller, slug, { slug, taskId, kind: "corrective", message, replace, workerName: extra.workerName })
     if (!steerRes.ok) return { ok: false, error: steerRes.error ?? "steer failed", ...baseInfo, tokens, steer: steerRes }
     const nextCount = Number((phase as any).next ?? 1)
     const updated = await this.withProject(slug, async (state, store) => {
@@ -3559,28 +3764,34 @@ export class ProjectService {
       if (task.status !== "For Review") {
         return { ok: false, merged: false, error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
       }
-      const now = Date.now()
-      const markChildren = () => {
-        const children: string[] = []
-        for (const child of state.tasks) {
-          if (child.id !== task.id && child.parentId === task.id && child.status !== "Done" && child.status !== "Canceled") {
-            child.retargetPending = true
-            child.retargetBaseRef = task.mergeBaseBranch ?? child.retargetBaseRef ?? null
-            child.updatedAt = now
-            children.push(child.id)
-          }
+      if (task.pr?.number || task.pr?.url) {
+        const label = task.pr.number ? `#${task.pr.number}` : task.pr.url
+        return {
+          ok: false,
+          merged: false,
+          error: `Task ${task.id} has a recorded pull request (${label}); use oc_lp_pr action merge for it instead of a local merge.`,
         }
-        return children
       }
+      const now = Date.now()
+      const markChildren = (baseRef: string | null) => this.markChildrenForRetargetLocked(state, task, baseRef, null, now)
       if (task.form === "shared") {
         const commit = await headSha(task.checkout || task.repo)
         task.mergedAt = now
         task.mergeCommit = commit
         task.mergeBaseBranch = task.sharedBranch || (await currentBranch(task.repo)) || null
         task.updatedAt = now
-        const children = markChildren()
+        const children = markChildren(task.mergeBaseBranch)
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} shared-checkout work accepted as merged.`)
-        return { ok: true, merged: true, local: true, method: "shared-checkout", taskId: task.id, commit, childrenMarkedForRetarget: children }
+        return {
+          ok: true,
+          merged: true,
+          local: true,
+          method: "shared-checkout",
+          taskId: task.id,
+          commit,
+          childrenMarkedForRetarget: children,
+          next: children.length ? "Child tasks will get local retarget instructions on their next steer." : undefined,
+        }
       }
       const repo = task.repo
       const branch = task.branch || taskBranchName(task.id)
@@ -3590,60 +3801,76 @@ export class ProjectService {
       const baseBranch = requestedBase || current
       if (!baseBranch) return { ok: false, merged: false, error: `The shared checkout in ${repo} is not on a branch.` }
       if (isCoordBranch(baseBranch) || isHoldBranch(baseBranch)) {
-        return { ok: false, merged: false, error: `Base branch '${baseBranch}' is a coord/hold branch; switch the shared checkout to the real base branch before merging.` }
+        return { ok: false, merged: false, error: `Base branch '${baseBranch}' is a coord/hold branch; choose the real base branch before merging.` }
       }
       if (!(await localBranchExists(repo, baseBranch))) return { ok: false, merged: false, error: `Base branch '${baseBranch}' does not exist locally.` }
       if (baseBranch === branch) return { ok: false, merged: false, error: `Task branch ${branch} is already the shared checkout's branch.` }
-      const st = await statusPorcelain(repo)
-      if (!st.ok) return { ok: false, merged: false, error: `git status failed in ${repo}: ${st.error ?? "unknown error"}` }
-      if (st.paths.length > 0) {
-        return { ok: false, merged: false, error: `The shared checkout in ${repo} has uncommitted changes: ${st.paths.join(", ")}. Only a clean shared checkout can be merged into.` }
-      }
-      if (current !== baseBranch) {
-        const sw = await switchBranch(repo, baseBranch)
-        if (!sw.ok) return { ok: false, merged: false, error: `Could not switch the shared checkout to ${baseBranch}: ${sw.message}` }
-      }
-      const tree = await git(repo, ["merge-tree", "--write-tree", "HEAD", branch], { timeoutMs: 120000 })
-      if (!tree.ok) {
-        if (tree.exitCode === 1 && !tree.timedOut && !tree.errorCode && !tree.signal) {
-          return {
-            ok: false,
-            merged: false,
-            conflict: true,
-            taskId: task.id,
-            branch,
-            baseBranch,
-            error: `Merging ${branch} into ${baseBranch} has conflicts. Steer the worker to merge ${baseBranch} into its branch, resolve the conflicts, run the checks, and push/commit.`,
-            conflictOutput: (tree.stdout || tree.stderr || "").slice(0, 2000),
-          }
+      if (!(await localBranchExists(repo, branch))) return { ok: false, merged: false, error: `Task branch '${branch}' does not exist locally.` }
+
+      return this.withRepoOp(repo, async () => {
+        const st = await statusPorcelain(repo)
+        if (!st.ok) return { ok: false, merged: false, error: `git status failed in ${repo}: ${st.error ?? "unknown error"}` }
+        if (st.paths.length > 0) {
+          return { ok: false, merged: false, error: `The shared checkout in ${repo} has uncommitted changes: ${st.paths.join(", ")}. Only a clean shared checkout can be merged into.` }
         }
-        return { ok: false, merged: false, error: `git merge-tree failed: ${(tree.stdout || tree.stderr || tree.error || "").trim()}` }
-      }
-      const merge = await git(repo, ["merge", "--no-edit", "--no-ff", branch], { timeoutMs: 120000 })
-      if (!merge.ok) {
-        await git(repo, ["merge", "--abort"]).catch(() => {})
-        return { ok: false, merged: false, error: `git merge ${branch} failed: ${(merge.stderr || merge.stdout || merge.error || "").trim()}` }
-      }
-      const commit = await headSha(repo)
-      task.mergedAt = now
-      task.mergeCommit = commit
-      task.mergeBaseBranch = baseBranch
-      if (task.pr) task.pr = { ...task.pr, mergedAt: now }
-      task.updatedAt = now
-      const children = markChildren()
-      await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} merged ${branch} into ${baseBranch} locally.`)
-      return {
-        ok: true,
-        merged: true,
-        local: true,
-        method: "merge",
-        taskId: task.id,
-        branch,
-        baseBranch,
-        commit,
-        childrenMarkedForRetarget: children,
-        output: (merge.stdout || merge.stderr || "").trim(),
-      }
+        // Preflight against explicit refs before touching the shared checkout's checked-out branch.
+        const tree = await git(repo, ["merge-tree", "--write-tree", baseBranch, branch], { timeoutMs: 120000 })
+        if (!tree.ok) {
+          if (tree.exitCode === 1 && !tree.timedOut && !tree.errorCode && !tree.signal) {
+            return {
+              ok: false,
+              merged: false,
+              conflict: true,
+              taskId: task.id,
+              branch,
+              baseBranch,
+              error: `Merging ${branch} into ${baseBranch} has conflicts. Steer the worker to merge ${baseBranch} into its branch, resolve the conflicts, run the checks, and commit.`,
+              conflictOutput: (tree.stdout || tree.stderr || "").slice(0, 2000),
+            }
+          }
+          return { ok: false, merged: false, error: `git merge-tree failed: ${(tree.stdout || tree.stderr || tree.error || "").trim()}` }
+        }
+        let switched = false
+        if (current !== baseBranch) {
+          const sw = await switchBranch(repo, baseBranch)
+          if (!sw.ok) return { ok: false, merged: false, error: `Could not switch the shared checkout to ${baseBranch}: ${sw.message}` }
+          switched = true
+        }
+        const merge = await git(repo, ["merge", "--no-edit", "--no-ff", branch], { timeoutMs: 120000 })
+        if (!merge.ok) {
+          await git(repo, ["merge", "--abort"]).catch(() => {})
+          if (switched && current) await switchBranch(repo, current).catch(() => {})
+          return { ok: false, merged: false, error: `git merge ${branch} failed: ${(merge.stderr || merge.stdout || merge.error || "").trim()}` }
+        }
+        let switchedBack = false
+        let switchBackWarning: string | undefined
+        if (switched && current && current !== baseBranch) {
+          const back = await switchBranch(repo, current)
+          if (back.ok) switchedBack = true
+          else switchBackWarning = `Merged into ${baseBranch}, but the shared checkout could not switch back to ${current}: ${back.message}`
+        }
+        const commit = await headSha(repo)
+        task.mergedAt = now
+        task.mergeCommit = commit
+        task.mergeBaseBranch = baseBranch
+        task.updatedAt = now
+        const children = markChildren(baseBranch)
+        await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} merged ${branch} into ${baseBranch} locally.`)
+        return {
+          ok: true,
+          merged: true,
+          local: true,
+          method: "merge",
+          taskId: task.id,
+          branch,
+          baseBranch,
+          commit,
+          switchedBack,
+          ...(switchBackWarning ? { warnings: [switchBackWarning] } : {}),
+          childrenMarkedForRetarget: children,
+          output: (merge.stdout || merge.stderr || "").trim(),
+        }
+      })
     })
   }
 
@@ -3668,6 +3895,7 @@ export class ProjectService {
     const method = ["merge", "squash", "rebase"].includes(String(args.method)) ? String(args.method) : "merge"
     const nameWithOwner = await this.repoSlug(repo)
     if (!nameWithOwner) return { ok: false, merged: false, error: "could not determine the repository owner and name for gh pr merge", sync }
+    const remoteName = await resolveRemoteForOwner(repo, nameWithOwner)
     const liveView = await this.ghPrView(repo, prNum)
     if (!liveView.ok) return { ok: false, merged: false, error: liveView.error, sync }
     if (String(liveView.data.state ?? "").toUpperCase() !== "OPEN") {
@@ -3726,19 +3954,12 @@ export class ProjectService {
     const post = await this.withProject(slug, async (state, store) => {
       const task = this.taskById(state, String(args.taskId ?? ""))
       const r = task ? await this.removePrWatchesForTaskLocked(state, task.id) : []
-      const children: string[] = []
+      let children: string[] = []
       if (task) {
         task.pr = { ...(task.pr ?? {}), number: prNum, mergedAt: now, repo: task.pr?.repo || repo, baseRef: sync.baseRef || task.pr?.baseRef }
         task.mergeBaseBranch = sync.baseRef || task.mergeBaseBranch || null
         task.updatedAt = now
-        for (const child of state.tasks) {
-          if (child.id !== task.id && child.parentId === task.id && child.status !== "Done" && child.status !== "Canceled") {
-            child.retargetPending = true
-            child.retargetBaseRef = sync.baseRef || child.retargetBaseRef || null
-            child.updatedAt = now
-            children.push(child.id)
-          }
-        }
+        children = this.markChildrenForRetargetLocked(state, task, sync.baseRef || task.mergeBaseBranch || null, remoteName, now)
       }
       await this.writeProjectDocs(store, state, `${dateString(now)} — PR #${prNum} merged.`)
       return { watches: r, childrenMarkedForRetarget: children, baseRef: sync.baseRef ?? null }
@@ -3843,6 +4064,7 @@ export class ProjectService {
       }
 
       for (const { repo } of included) {
+        await this.withRepoOp(repo, async () => {
         const repoRecord: any = { repo, worktreesRemoved: [], branchesRemoved: [], kept: [] }
         summary.repositories = summary.repositories ?? []
         summary.repositories.push(repoRecord)
@@ -4024,6 +4246,10 @@ export class ProjectService {
             if (del.ok) {
               summary.removedBranches.push({ repo, branch, merged })
               repoRecord.branchesRemoved.push(branch)
+              if (match.kind === "hold" && match.task.holdBranch === branch) {
+                match.task.holdBranch = null
+                match.task.updatedAt = Date.now()
+              }
             } else {
               summary.keptBranches.push({ repo, branch, reason: del.message ?? "git branch delete failed" })
               const arr = keptBranchesByTask.get(match.task.id) ?? []
@@ -4062,6 +4288,9 @@ export class ProjectService {
             return m.task?.id === task.id
           })
           task.remainingBranches = remaining
+          if (task.holdBranch && !afterBranches.includes(task.holdBranch) && !wtStillExists) {
+            task.holdBranch = null
+          }
           const attachedSub = state.watches.some((w) => isSubWatch(w) && w.taskId === task.id && !w.ended)
           if (remaining.length === 0 && !attachedSub && !wtStillExists && !task.checkout) {
             task.cleanedAt = task.cleanedAt ?? Date.now()
@@ -4096,6 +4325,7 @@ export class ProjectService {
             }
           }
         } catch {}
+        })
       }
 
       // Step 6: extra workspaces that are missing, foreign, or explicitly removed.
@@ -4120,6 +4350,7 @@ export class ProjectService {
         }
         const idx = state.extraWorkspaces.findIndex((p) => samePath(p, extraPath))
         if (idx >= 0) state.extraWorkspaces.splice(idx, 1)
+        clearPendingInitialCommitsUnder(state, extraPath)
         summary.extraWorkspacesRemoved.push(extraPath)
         const reason = !existsDir ? "directory is missing" : !namesStore ? "binding is missing or names another store" : "owner asked to remove it"
         summary.messages.push(`Removed extra workspace ${extraPath} (${reason}).`)
@@ -4135,11 +4366,23 @@ export class ProjectService {
   // Worker completion hook and timers
   // ---------------------------------------------------------------------
 
-  async onIdle(sessionID: string, background?: any[]): Promise<ToolResult> {
+  async onIdle(sessionID: string, background?: any[], options?: { verifyIdle?: boolean }): Promise<ToolResult> {
     if (!sessionID) return { ok: true, handled: false }
     if (Array.isArray(background) && background.length > 0) {
       // The session still owns a background shell/subagent; OpenCode fires this hook again when that work reports.
       return { ok: true, handled: false, reason: "background work outstanding" }
+    }
+    if (options?.verifyIdle) {
+      // Hook delivery and retries verify the session is genuinely idle; a test/direct call may skip the lookup.
+      try {
+        const info = await this.ctx.session.get({ sessionID })
+        const idleAt = info?.time?.idle
+        const busyAt = info?.time?.busy
+        const isIdle = Boolean(info) && idleAt !== undefined && idleAt !== null && (!busyAt || idleAt >= busyAt)
+        if (!isIdle) return { ok: true, handled: false, reschedule: true, reason: "worker session is still busy or unavailable" }
+      } catch {
+        return { ok: true, handled: false, reschedule: true, reason: "worker session is still busy or unavailable" }
+      }
     }
     const all = await loadAllStates(this.dataDir)
     const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID))
@@ -4151,16 +4394,25 @@ export class ProjectService {
       const task = state.tasks.find((t) => t.worker?.sessionID === sessionID)
       if (!task || !task.worker) return { done: true as const, result: { ok: true, handled: false } }
       const worker = task.worker
-      if (worker.status === "finishing") return { done: true as const, result: { ok: true, handled: false, reason: "worker result is already being processed" } }
-      if (worker.status !== "starting" && worker.status !== "running") {
+      const now = Date.now()
+      if (worker.status === "finishing") {
+        const staleClaim = !worker.finishingSince || now - worker.finishingSince > 60_000
+        if (!staleClaim) return { done: true as const, result: { ok: true, handled: false, reason: "worker result is already being processed" } }
+      }
+      if (worker.status !== "starting" && worker.status !== "running" && worker.status !== "finishing") {
         return { done: true as const, result: { ok: true, handled: false, reason: `worker status is ${worker.status}` } }
       }
-      const now = Date.now()
-      if (worker.status === "starting" && now - worker.startedAt < 15_000) {
+      if (worker.status === "starting" || worker.status === "running") {
         // A freshly created/steered worker can emit an early idle before its kickoff/steer is delivered.
         // Ask the caller to re-check shortly instead of declaring "no done line".
         const earlyLine = await this.readDoneFile(worker.doneFile)
-        if (!earlyLine) return { done: true as const, result: { ok: true, handled: false, reschedule: true, reason: "worker is still starting" } }
+        if (!earlyLine) {
+          const startingGrace = worker.status === "starting" && now - worker.startedAt < 15_000
+          const runningGrace = Boolean(worker.runningSince && now - worker.runningSince < 10_000)
+          if (startingGrace || runningGrace) {
+            return { done: true as const, result: { ok: true, handled: false, reschedule: true, reason: "worker is still starting" } }
+          }
+        }
       }
       if (worker.expectedCancel) {
         worker.status = "cancelled"
@@ -4183,6 +4435,7 @@ export class ProjectService {
         return { done: true as const, result: { ok: true, handled: true, suppressed: true, taskId: task.id } }
       }
       worker.status = "finishing"
+      worker.finishingSince = now
       task.updatedAt = now
       await this.writeProjectDocs(store, state)
       return {
@@ -4205,7 +4458,9 @@ export class ProjectService {
     } catch {}
 
     // Phase 2: record the result and a durable notification outbox entry, then release the lock before notifying.
-    const phase2 = await this.withProject(slug, async (state, store) => {
+    let phase2: any
+    try {
+      phase2 = await this.withProject(slug, async (state, store) => {
       const task = state.tasks.find((t) => t.id === phase1.taskId)
       const worker = task?.worker
       if (!task || !worker || worker.sessionID !== sessionID || worker.status !== "finishing" || worker.attempt !== phase1.attempt) {
@@ -4221,6 +4476,7 @@ export class ProjectService {
       }
       worker.completedAt = now
       worker.expectedCancel = false
+      worker.finishingSince = undefined
       task.worker.handledLine = doneLine
       if (!doneLine) {
         worker.status = "stopped"
@@ -4266,7 +4522,22 @@ export class ProjectService {
         coordinatorSessionID: state.coordinatorSessionID ?? null,
         ownerSessionID: worker.ownerSessionID ?? null,
       }
-    })
+      })
+    } catch (err) {
+      // A phase-2 failure (report write, save, lock timeout) must not leave the worker stuck in "finishing".
+      await this.withProject(slug, async (state, store) => {
+        const task = state.tasks.find((t) => t.id === phase1.taskId)
+        const worker = task?.worker
+        if (task && worker && worker.sessionID === sessionID && worker.attempt === phase1.attempt && worker.status === "finishing") {
+          worker.status = "running"
+          worker.finishingSince = undefined
+          worker.runningSince = Date.now() - 15_000
+          task.updatedAt = Date.now()
+          await this.writeProjectDocs(store, state)
+        }
+      }).catch(() => {})
+      throw err
+    }
     if (phase2.done) return phase2.result
 
     const sent = await this.notifyCoordinator(
@@ -4319,7 +4590,6 @@ export class ProjectService {
                 w.status !== "starting" &&
                 w.status !== "running" &&
                 w.status !== "finishing" &&
-                w.notifyPending.attempts < 50 &&
                 w.notifyPending.nextAt <= now,
             )
           })
@@ -4381,7 +4651,10 @@ export class ProjectService {
       for (const w of state.watches) {
         if (watchIsPaused(w)) continue
         if (w.retryAt !== null && w.retryAt !== undefined) {
-          out.push({ slug, id: w.id, kind: w.kind, dueAt: w.retryAt })
+          // A pending wake carries a delivery lease: do not re-arm before it expires while a send is in flight.
+          const pending = (w as any).pendingWake as { leaseUntil?: number | null } | null | undefined
+          const due = pending ? Math.max(w.retryAt, pending.leaseUntil ?? 0) : w.retryAt
+          out.push({ slug, id: w.id, kind: w.kind, dueAt: due })
           continue
         }
         if (watchIsEnded(w)) continue
@@ -4417,6 +4690,13 @@ export class ProjectService {
       if (retrying) {
         if (watch.retryAt !== dueAt) return { kind: "skip" as const, skipped: "stale timer" }
         const pending = watch.pendingWake!
+        if (pending.leaseUntil && pending.leaseUntil > now) {
+          return { kind: "skip" as const, skipped: "delivery in flight", nextDueAt: pending.leaseUntil }
+        }
+        const leaseUntil = now + 30_000
+        watch.pendingWake = { ...pending, leaseUntil }
+        watch.retryAt = leaseUntil
+        await this.writeProjectDocs(store, state)
         return {
           kind: "send" as const,
           watchId: watch.id,
@@ -4424,7 +4704,7 @@ export class ProjectService {
           text: pending.text,
           description: pending.description,
           transition: pending.transition ?? "retry",
-          retryAt: watch.retryAt!,
+          retryAt: leaseUntil,
           coordinatorSessionID: state.coordinatorSessionID ?? null,
           ownerSessionID: isSubWatch(watch) ? watch.ownerSessionID ?? null : null,
           ownerSessionForTask: state.tasks.find((t) => t.worker?.sessionID && isPrWatch(watch) && t.id === watch.taskId)?.worker?.ownerSessionID ?? null,
@@ -4506,8 +4786,8 @@ export class ProjectService {
         return { kind: "skip" as const, skipped: "unsupported watch" }
       }
 
-      const claimRetryAt = now
-      watch.pendingWake = { text, description, transition }
+      const claimRetryAt = now + 30_000
+      watch.pendingWake = { text, description, transition, leaseUntil: claimRetryAt }
       watch.retryAt = claimRetryAt
       watch.lastError = null
       await this.writeProjectDocs(store, state)
@@ -4550,6 +4830,7 @@ export class ProjectService {
         return { ok: true, fired: true, kind: claim.watchKind, watchId: claim.watchId, notified: true, transition: claim.transition }
       }
       watch.lastError = sent.error
+      watch.pendingWake = { ...watch.pendingWake, leaseUntil: null }
       watch.retryAt = Date.now() + RETRY_DELAY_MS
       await this.writeProjectDocs(store, state)
       return {

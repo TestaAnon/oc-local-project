@@ -1,5 +1,6 @@
 import fsp from "node:fs/promises"
 import path from "node:path"
+import crypto from "node:crypto"
 import { execFile } from "node:child_process"
 import { absPath, ensureDir, exists, isDirectory, readText, samePath, toPosix } from "./util"
 
@@ -429,12 +430,46 @@ export async function fetchRef(repo: string, refspec: string, remote = "origin")
   return git(repo, ["fetch", remote, refspec], { timeoutMs: 120000 })
 }
 
-function githubSlugFromUrl(url: string): string | null {
-  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url ?? "").trim())
-  return m ? `${m[1]}/${m[2]}` : null
+/**
+ * Fetch a ref into a unique temporary ref and resolve that ref, so concurrent fetches in the same repository
+ * never race over the shared FETCH_HEAD file.
+ */
+export async function fetchResolvedCommit(
+  repo: string,
+  remote: string,
+  refspec: string,
+): Promise<{ ok: true; sha: string } | { ok: false; error: string }> {
+  const tmpRef = `refs/oc-lp/fetch-${process.pid}-${crypto.randomBytes(6).toString("hex")}`
+  const fetched = await git(repo, ["fetch", "--no-tags", remote, `${refspec}:${tmpRef}`], { timeoutMs: 120000 })
+  if (!fetched.ok) {
+    return { ok: false, error: `git fetch ${remote} ${refspec} failed: ${(fetched.stderr || fetched.stdout || fetched.error || "").trim()}` }
+  }
+  try {
+    const resolved = await git(repo, ["rev-parse", "--verify", `${tmpRef}^{commit}`])
+    const sha = resolved.ok ? resolved.stdout.trim() : ""
+    if (!sha) return { ok: false, error: `fetched ${refspec} from ${remote} did not resolve to a commit` }
+    return { ok: true, sha }
+  } finally {
+    await git(repo, ["update-ref", "-d", tmpRef]).catch(() => {})
+  }
 }
 
-/** Pick the local remote whose GitHub owner/name matches the repository gh resolves (upstream beats origin, etc.). */
+/** Parse owner/repo from HTTP(S), SSH or scp-style git remotes on any host (github.com, GitHub Enterprise, etc.). */
+function networkRemoteSlug(url: string): string | null {
+  const s = String(url ?? "").trim()
+  if (!s) return null
+  if (/^file:\/\//i.test(s)) return null
+  const isNetwork = /^(?:https?|ssh|git):\/\//i.test(s) || /^[^@\s/]+@[^:\s/]+:/.test(s)
+  if (!isNetwork) return null
+  const stripped = s.replace(/^[a-z]+:\/\//i, "").replace(/^[^@/]+@/, "")
+  const parts = stripped.split(/[:\/]/).filter(Boolean)
+  if (parts.length < 3) return null
+  const repo = parts[parts.length - 1].replace(/\.git$/i, "")
+  const owner = parts[parts.length - 2]
+  return owner && repo ? `${owner}/${repo}` : null
+}
+
+/** Pick the local remote whose owner/name matches the repository gh resolves (upstream beats origin, etc.). */
 export async function resolveRemoteForOwner(repo: string, nameWithOwner: string): Promise<string | null> {
   const target = String(nameWithOwner ?? "").trim().toLowerCase()
   if (!target) return null
@@ -444,22 +479,22 @@ export async function resolveRemoteForOwner(repo: string, nameWithOwner: string)
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
-  let nonGitHubOrigin: string | null = null
-  let sawGitHubRemote = false
+  let localFallback: string | null = null
+  let sawNetworkRemote = false
   for (const name of names) {
     const urlRes = await git(repo, ["remote", "get-url", name])
     if (!urlRes.ok) continue
     const url = urlRes.stdout.trim()
-    const slug = githubSlugFromUrl(url)
+    const slug = networkRemoteSlug(url)
     if (slug) {
-      sawGitHubRemote = true
+      sawNetworkRemote = true
       if (slug.toLowerCase() === target) return name
-    } else if (name === "origin") {
-      nonGitHubOrigin = url
+    } else if (!localFallback) {
+      // Local filesystem remote (mirror/test): acceptable only when no network remote exists at all.
+      localFallback = name
     }
   }
-  // Local-filesystem remotes (tests, mirrors) are acceptable when no GitHub remote is configured.
-  if (!sawGitHubRemote && nonGitHubOrigin) return "origin"
+  if (!sawNetworkRemote && localFallback) return localFallback
   return null
 }
 

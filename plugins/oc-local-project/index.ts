@@ -166,33 +166,43 @@ export default Plugin.define({
     }
 
     const idleRetries = new Map<string, { attempts: number; timer: any }>()
+    const clearIdleRetry = (sid: string) => {
+      const prev = idleRetries.get(sid)
+      if (prev?.timer) clearTimeout(prev.timer)
+      idleRetries.delete(sid)
+    }
     const runIdle = async (sid: string, background?: any[], attempt = 0): Promise<void> => {
       if (disposed) return
       try {
-        const outcome: any = await service.onIdle(sid, background)
-        if (outcome?.reschedule && attempt < 4) {
+        // The hook re-checks that the session is still idle before finalizing, so stale retries are harmless.
+        const outcome: any = await service.onIdle(sid, background, { verifyIdle: true })
+        if (outcome?.reschedule && attempt < 4 && !disposed) {
           const prev = idleRetries.get(sid)
           if (prev?.timer) clearTimeout(prev.timer)
           const timer = setTimeout(() => {
+            idleRetries.delete(sid)
             void runIdle(sid, undefined, attempt + 1)
           }, 2000 * (attempt + 1))
           ;(timer as any).unref?.()
           idleRetries.set(sid, { attempts: attempt + 1, timer })
         } else {
-          idleRetries.delete(sid)
+          clearIdleRetry(sid)
         }
       } catch (err: any) {
         const message = String(err?.message ?? err)
         console.error("[oc-local-project] idle hook error:", err)
-        if (/timed out waiting for lock/i.test(message) && attempt < 8) {
+        if (/timed out waiting for lock/i.test(message) && attempt < 8 && !disposed) {
           const prev = idleRetries.get(sid)
           if (prev?.timer) clearTimeout(prev.timer)
           const delay = Math.min(30_000, 3000 * (attempt + 1))
           const timer = setTimeout(() => {
+            idleRetries.delete(sid)
             void runIdle(sid, undefined, attempt + 1)
           }, delay)
           ;(timer as any).unref?.()
           idleRetries.set(sid, { attempts: attempt + 1, timer })
+        } else {
+          clearIdleRetry(sid)
         }
       }
       try {
@@ -230,7 +240,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?, parentId?, goalId?}], gitName?, gitEmail?, initGit?) persists the store and Queued tasks before git identity checks, so a git failure leaves the project in place with a warning; attach (slug?, wake?: boolean, newWorkspace?) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; on an owner turn it records this session as coordinator, relocates a store whose workspace is home/missing/foreign to a new folder (or newWorkspace), recovers checkout blockers/hold branches, returns checkoutBlockers, holdBranch, unhandledDoneLine, joinReady, userPreferences, pendingInitialCommits, and reconciles workers that are idle but were never processed; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, backing up old notes/handoff/preferences and writing the plugin-aware preferences template; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace (path; non-git or missing paths are recorded and stay Queued until they are git checkouts) / remove_workspace (path); write_bindings (slug?). The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
+          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?, parentId?, goalId?}], gitName?, gitEmail?, initGit?) persists the store and Queued tasks before the git identity check, so a git identity/initial-commit failure leaves the project in place with a warning (a git init failure still prevents creation); attach (slug?, wake?: boolean, newWorkspace?) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; on an owner turn it records this session as coordinator, relocates a store whose workspace is home/missing/foreign to a new folder (or newWorkspace; relocation waits while active tasks exist, and a named newWorkspace is used as given unless it is home, a root, a file, or bound to another project), recovers checkout blockers and hold branches, and returns checkoutRecovery, relocation, per-task checkoutBlocker/holdBranch/unhandledDoneLine/retargetPending, reconciled, joinReady, userPreferences, pendingInitialCommits; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, backing up old notes/handoff/preferences and writing the plugin-aware preferences template; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace (path; non-git or missing paths are recorded and stay Queued until they are git checkouts) / remove_workspace (path); write_bindings (slug?). The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
@@ -246,7 +256,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_worker",
         description:
-          "Start and steer worker sessions for local project tasks. Actions: spawn (taskId, goal?, doneBar?, constraints?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?) validates the task first, prepares git identity/worktree (a clean shared checkout with the task branch checked out gets a hold/<TASK-ID> branch; a dirty one returns code checkout_blocked with paths; startPr works only for worktree), allocates attempt token and worker name, builds the kickoff (including slice branches for joins), creates the child session, and starts it. If model is omitted, the worker agent's configured model is used when present, otherwise the coordinator session's model is inherited; the effective model is saved for replacements. A failed spawn rolls back task edits and the worker number. steer (taskId, message, kind?: 'corrective'|'resume'|'answer', replace?: boolean, workerName?) sends the next attempt to the current worker; corrective steers increment redirects and replace the worker after two, while answer/resume clear owner questions or archive/stop state. Steer and answer are refused while the project is archived or owner-stopped, while the task is waiting on the owner, while a result is being processed, or when closed; unarchive/continue first. replace works like steer with replace=true and a replacement never inherits the previous worker's done file; a failed replacement leaves an interrupted running worker recorded as stopped. A stacked child task whose parent merged gets retarget instructions on its next steer. result/get (taskId) returns the task and full report. If steer fails on a resume/answer it falls back to a fresh worker.",
+          "Start and steer worker sessions for local project tasks. Actions: spawn (taskId, goal?, doneBar?, constraints?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?) validates the task first, prepares git identity/worktree (a clean shared checkout with the task branch checked out gets a hold/<TASK-ID> branch; a dirty one returns code checkout_blocked with paths; startPr works only for worktree), allocates attempt token and worker name, builds the kickoff (including slice branches for joins), creates the child session, and starts it. If model is omitted, the worker agent's configured model is used when present, otherwise the coordinator session's model is inherited; the effective model is saved for replacements. A failed spawn rolls back task edits and the worker number. steer (taskId, message, kind?: 'corrective'|'resume'|'answer', replace?: boolean, workerName?) sends the next attempt to the current worker; corrective steers increment redirects and replace the worker after two, while answer/resume clear owner questions or archive/stop state. Steer and answer are refused while the project is archived or owner-stopped, while the task is waiting on the owner, while a result is being processed, or when closed; unarchive/continue first. replace works like steer with replace=true and a replacement never inherits the previous worker's done file; a failed replacement leaves an interrupted running worker recorded as stopped. A stacked child task whose parent merged (or was merged locally) gets retarget instructions with the correct remote/base branch on its next steer, or in its initial kickoff if spawned later; the pending flag clears once those instructions are delivered. result/get (taskId) returns the task and full report. If steer fails on a resume/answer it falls back to a fresh worker.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
@@ -262,7 +272,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_pr",
         description:
-          "Check and merge a task's pull request like the ready workflow. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state and draft status, picks the local git remote matching the GitHub repo gh resolves, fetches base and head, runs git merge-tree, compares failing checks with the exact fetched base commit (same-workflow Actions runs for the same event plus commit check-runs/statuses for non-Actions checks; cancelled checks are non-blocking; failed comparisons are reported unclassified and never steered), checks unresolved review threads for a reply from the PR author or the authenticated account after the last non-author comment (paginated), and steers the worker once per new failure token or head. Conflict and failure redirects count per worker across heads; the second PR-sync redirect replaces the worker and resets the count. Concurrent syncs for a task are serialized. Returns merge and CI status as separate facts and ready:true only when the PR is open and not draft, merge is clean, CI has no PR-only failures/unclassified failures and no pending checks (unless noChecksReported is allowed with allowNoChecks:true for a repo with no CI), and every unresolved thread has a reply. merge (taskId, method?: 'merge'|'squash'|'rebase', allowNoChecks?) runs sync first, requires For Review, re-reads the PR head/state, merges with --match-head-commit pinned to the checked head, and confirms GitHub reports MERGED; a merge-queue/auto-merge exit 0 returns {merged:false, queued:true} and keeps the task and watches as they are. A confirmed merge marks child tasks whose parentId is this task for retargeting on their next steer. merge_local (taskId, baseBranch?) merges a For Review worktree task's coord/<TASK-ID> branch into the clean shared checkout's current branch (or baseBranch) without a PR; conflicts are returned without changing state, and children are marked for retargeting. The coordinator decides whether to merge; never merge when the owner asked to do it themselves.",
+          "Check and merge a task's pull request like the ready workflow. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state and draft status, picks the local git remote matching the GitHub repo gh resolves, fetches base and head into unique temporary refs, runs git merge-tree, compares failing checks with the exact fetched base commit (same-workflow Actions runs for the same event plus paginated commit check-runs/statuses for non-Actions checks; cancelled checks are non-blocking; failed comparisons are reported unclassified and never steered), checks unresolved review threads for a reply by the PR author or the authenticated viewer after the last non-author comment (paginated), and steers the worker once per new failure token or head. A CLOSED PR removes keep-ready watches and stops; a MERGED PR observed during sync (for example after a merge queue or an external merge) is recorded as merged, removes keep-ready watches, and marks children for retargeting. Conflict and failure redirects count per worker across heads; the second PR-sync redirect replaces the worker and resets the count. Concurrent syncs for a task are serialized. Returns merge and CI status as separate facts and ready:true only when the PR is open and not draft, merge is clean, CI has no PR-only failures/unclassified failures and no pending checks (unless noChecksReported is allowed with allowNoChecks:true for a repo with no CI), and every unresolved thread has a reply. merge (taskId, method?: 'merge'|'squash'|'rebase', allowNoChecks?) runs sync first, requires For Review, re-reads the PR head/state, merges with --match-head-commit pinned to the checked head, and confirms GitHub reports MERGED; a merge-queue/auto-merge exit 0 returns {merged:false, queued:true} and keeps the task and watches as they are. A confirmed merge marks child tasks whose parentId is this task for retargeting on their next steer. merge_local (taskId, baseBranch?) merges a For Review worktree task's coord/<TASK-ID> branch into the clean shared checkout's current branch (or baseBranch) without a PR; tasks with a recorded PR are refused, git merge-tree is preflighted against explicit refs before the shared checkout is switched, conflicts are returned without changing state or the checked-out branch, the original branch is restored after a merge into a different baseBranch, and children are marked for local retargeting. The coordinator decides whether to merge; never merge when the owner asked to do it themselves.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.prAction(caller, args)),

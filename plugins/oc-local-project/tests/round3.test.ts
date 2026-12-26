@@ -457,15 +457,17 @@ describe("round 3 audit fixes and features", () => {
     let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(state.tasks.find((x: any) => x.id === "LOC-2").retargetPending).toBe(true)
     expect(state.tasks.find((x: any) => x.id === "LOC-1").mergedAt).toBeGreaterThan(0)
-    // Steer the child: the prompt carries the retarget instructions and the flag clears.
+    // The child is spawned after the merge: its initial kickoff carries the local retarget instructions and clears the flag.
     const child = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "LOC-2" })
     expect(child.ok).toBe(true)
-    const steered = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId: "LOC-2", message: "Continue after the parent merged." })
-    expect(steered.ok).toBe(true)
-    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Parent pull request merged")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Parent task was merged locally")
     expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("main")
     state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(state.tasks.find((x: any) => x.id === "LOC-2").retargetPending).toBe(false)
+    // A later steer has no leftover retarget note.
+    const steered = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId: "LOC-2", message: "Continue after the parent merged." })
+    expect(steered.ok).toBe(true)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).not.toContain("Parent task was merged locally")
     // A conflict is returned without changing state.
     const t2 = await setup("localmerge2", { tasks: [{ title: "Conflict", goal: "x", doneBar: "x" }] })
     const sp = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: "LOC-1" })
@@ -631,5 +633,194 @@ describe("round 3 audit fixes and features", () => {
     const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "REC-1" })
     expect(get.task.worker.status).toBe("finished")
     expect(get.task.worker.pending.line).toBe("none")
+  })
+
+  test("merge_local restores the shared branch on conflict and switch-back, and refuses tasks with a recorded PR", async () => {
+    const t = await setup("mergelocalbranch", { tasks: [{ title: "Task", goal: "x", doneBar: "x" }] })
+    const taskId = `${t.prefix}-1`
+    const sp = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    await fsp.writeFile(path.join(sp.checkout, "task.txt"), "work\n", "utf8")
+    await cmd(sp.checkout, ["add", "task.txt"])
+    await cmd(sp.checkout, ["commit", "-m", `${taskId}: add task`])
+    await finish(t.service, t.ctx, t.slug, taskId, "none", "done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId, status: "For Review" })
+    await cmd(t.repo, ["switch", "-c", "other"])
+    const merged = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId, baseBranch: "main" })
+    expect(merged.ok).toBe(true)
+    expect(merged.baseBranch).toBe("main")
+    expect(merged.switchedBack).toBe(true)
+    expect((await cmd(t.repo, ["branch", "--show-current"])).trim()).toBe("other")
+    expect((await cmd(t.repo, ["show", "main:task.txt"])).trim()).toBe("work")
+    // Once a PR is recorded, merge_local refuses and leaves the branch alone.
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    state.tasks[0].pr = { number: 7 }
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const refused = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId })
+    expect(refused.ok).toBe(false)
+    expect(refused.error).toContain("pull request")
+    expect((await cmd(t.repo, ["branch", "--show-current"])).trim()).toBe("other")
+
+    // A conflict checked against an explicit base branch leaves the checked-out branch and working tree untouched.
+    const t2 = await setup("mergelocalconflict", { tasks: [{ title: "Conflict", goal: "x", doneBar: "x" }] })
+    const task2 = `${t2.prefix}-1`
+    const sp2 = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: task2 })
+    await fsp.writeFile(path.join(sp2.checkout, "README.md"), "branch version\n", "utf8")
+    await cmd(sp2.checkout, ["add", "README.md"])
+    await cmd(sp2.checkout, ["commit", "-m", `${task2}: change readme`])
+    await fsp.writeFile(path.join(t2.repo, "README.md"), "main version\n", "utf8")
+    await cmd(t2.repo, ["add", "README.md"])
+    await cmd(t2.repo, ["commit", "-m", "main change"])
+    await finish(t2.service, t2.ctx, t2.slug, task2, "none", "done")
+    await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "set_status", taskId: task2, status: "For Review" })
+    await cmd(t2.repo, ["switch", "-c", "other"])
+    const conflict = await t2.service.prAction(t2.caller, { slug: t2.slug, action: "merge_local", taskId: task2, baseBranch: "main" })
+    expect(conflict.ok).toBe(false)
+    expect(conflict.conflict).toBe(true)
+    expect((await cmd(t2.repo, ["branch", "--show-current"])).trim()).toBe("other")
+    await expect(fsp.stat(path.join(t2.repo, ".git", "MERGE_HEAD"))).rejects.toThrow()
+  })
+
+  test("relocation waits for active tasks and accepts an existing git repository as newWorkspace", async () => {
+    const t = await setup("relocateguard")
+    const taskId = `${t.prefix}-1`
+    const sp = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const binding = path.join(t.repo, ".opencode", "oc-local-project.md")
+    await fsp.writeFile(binding, "# opencode local project binding\n- store slug: someone-else\n", "utf8")
+    const existing = await makeRepo("relocation-target", { "target.txt": "hi\n" })
+    const first = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
+    expect(first.relocation.ok).toBe(false)
+    expect(first.relocation.error).toContain("active tasks")
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].checkout).toBe(sp.checkout)
+    // With no active work left, the existing repository is accepted instead of silently rejected.
+    state.tasks[0].status = "Canceled"
+    state.tasks[0].worker = null
+    await fsp.writeFile(path.join(t.store, "state.json"), JSON.stringify(state, null, 2))
+    const second = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
+    expect(second.relocation.ok).toBe(true)
+    expect(String(second.relocation.to).toLowerCase()).toBe(existing.replace(/\\/g, "/").toLowerCase())
+    expect((await fsp.readFile(path.join(existing, ".opencode", "oc-local-project.md"), "utf8")).length).toBeGreaterThan(0)
+  })
+
+  test("checkout blocker clears when the shared checkout leaves the task branch even if dirty files remain", async () => {
+    const t = await setup("blockerclear")
+    const taskId = `${t.prefix}-1`
+    await cmd(t.repo, ["switch", "-c", `coord/${taskId}`])
+    await fsp.writeFile(path.join(t.repo, "untracked-dirty.txt"), "dirty\n", "utf8")
+    const first = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    const blocked = first.tasks.find((x: any) => x.id === taskId)
+    expect(Array.isArray(blocked.checkoutBlocker)).toBe(true)
+    expect(blocked.checkoutBlocker.length).toBeGreaterThan(0)
+    await cmd(t.repo, ["switch", "main"])
+    const second = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
+    const cleared = second.tasks.find((x: any) => x.id === taskId)
+    expect(cleared.checkoutBlocker).toBeNull()
+    expect(second.checkoutRecovery.some((r: any) => r.taskId === taskId && r.action === "checkout-cleared")).toBe(true)
+  })
+
+  test("cleanup deletes a hold branch and clears the task's holdBranch", async () => {
+    const t = await setup("holdclean")
+    const taskId = `${t.prefix}-1`
+    const hold = `hold/${taskId}`
+    await cmd(t.repo, ["branch", hold, "main"])
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    state.tasks[0].status = "Done"
+    state.tasks[0].form = "worktree"
+    state.tasks[0].checkout = null
+    state.tasks[0].worker = null
+    state.tasks[0].holdBranch = hold
+    state.tasks[0].sharedBranch = "main"
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const res = await t.service.cleanupAction(t.caller, { slug: t.slug, baseBranch: "main" })
+    expect(res.ok).toBe(true)
+    expect(res.removedBranches.some((b: any) => b.branch === hold)).toBe(true)
+    const after = JSON.parse(await fsp.readFile(file, "utf8"))
+    expect(after.tasks[0].holdBranch ?? null).toBeNull()
+  })
+
+  test("timer delivery lease prevents a duplicate in-flight wake", async () => {
+    const t = await setup("timerlease")
+    const sub = await t.service.watchAction(t.caller, {
+      slug: t.slug,
+      action: "add_subscription",
+      label: "lease",
+      prompt: "LEASE_TEST",
+      trigger: { type: "every", every: "1 minute" },
+    })
+    expect(sub.ok).toBe(true)
+    let release: (() => void) | null = null
+    const original = t.ctx.session.synthetic
+    t.ctx.session.synthetic = (input: any) =>
+      new Promise((resolve) => {
+        t.ctx.synthetics.push(input)
+        release = () => resolve({ id: "syn", sessionID: input.sessionID })
+      })
+    const first = t.service.fireTimer(t.slug, sub.watch.id, sub.watch.nextDueAt)
+    for (let i = 0; i < 100 && !release; i++) await new Promise((r) => setTimeout(r, 10))
+    expect(release).toBeTruthy()
+    const upcoming = await t.service.upcomingWatches()
+    const entry = upcoming.find((u) => u.id === sub.watch.id)
+    expect(entry!.dueAt).toBeGreaterThan(Date.now() + 1000)
+    const dup = await t.service.fireTimer(t.slug, sub.watch.id, sub.watch.nextDueAt)
+    expect(dup.fired).not.toBe(true)
+    release!()
+    const done = await first
+    expect(done.fired).toBe(true)
+    expect(t.ctx.synthetics.length).toBe(1)
+    t.ctx.session.synthetic = original
+  })
+
+  test("onIdle verifies a busy session when asked and reclaims a stale finishing claim", async () => {
+    const t = await setup("idleverify")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const info = t.ctx.sessions.get(sid)
+    info.time = { created: Date.now() - 1000, busy: Date.now() - 100, idle: Date.now() - 500 }
+    const busy = await t.service.onIdle(sid, undefined, { verifyIdle: true })
+    expect(busy.handled).toBe(false)
+    expect(busy.reschedule).toBe(true)
+    info.time = { created: Date.now() - 1000, busy: Date.now() - 500, idle: Date.now() - 100 }
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", taskId)
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    state.tasks[0].worker.status = "finishing"
+    state.tasks[0].worker.finishingSince = Date.now() - 120_000
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const res = await t.service.onIdle(sid, undefined, { verifyIdle: true })
+    expect(res.handled).toBe(true)
+    expect(res.workerStatus).toBe("finished")
+  })
+
+  test("spawn clears a stale done file before delivery and keeps a fast new result", async () => {
+    const t = await setup("fastdone")
+    const taskId = `${t.prefix}-1`
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", taskId)
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "old-result\n", "utf8")
+    const original = t.ctx.session.prompt
+    t.ctx.session.prompt = async (input: any) => {
+      t.ctx.prompts.push(input)
+      await fsp.writeFile(doneFile, "fast-result\n", "utf8")
+      return { id: "msg_fast", sessionID: input.sessionID }
+    }
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    t.ctx.session.prompt = original
+    expect(spawn.ok).toBe(true)
+    expect((await fsp.readFile(doneFile, "utf8")).trim()).toBe("fast-result")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.supersededLine).toBe("old-result")
+    expect(state.tasks[0].worker.handledLine ?? null).toBeNull()
+  })
+
+  test("timezone-aware cron keeps local midnight and wall times across DST transitions", async () => {
+    expect(nextCronAfter("0 0 * * *", "America/New_York", Date.UTC(2027, 2, 14, 6, 0))).toBe(Date.UTC(2027, 2, 15, 4, 0))
+    expect(nextCronAfter("30 1 * * *", "America/New_York", Date.UTC(2027, 2, 14, 5, 0))).toBe(Date.UTC(2027, 2, 14, 6, 30))
+    expect(nextCronAfter("0 3 * * *", "America/New_York", Date.UTC(2027, 2, 14, 6, 0))).toBe(Date.UTC(2027, 2, 14, 7, 0))
+    expect(nextCronAfter("0 0 * * *", "America/New_York", Date.UTC(2027, 10, 7, 4, 0))).toBe(Date.UTC(2027, 10, 8, 5, 0))
   })
 })

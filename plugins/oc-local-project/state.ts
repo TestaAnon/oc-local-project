@@ -47,6 +47,8 @@ export interface WorkerRecord {
   stoppedReason?: string
   expectedCancel?: boolean
   startedAt: number
+  runningSince?: number
+  finishingSince?: number
   completedAt?: number
   lastNotifyError?: string
   notifyPending?: { attempts: number; nextAt: number; lastError?: string } | null
@@ -56,6 +58,7 @@ export interface PendingWake {
   text: string
   description: string
   transition?: string
+  leaseUntil?: number | null
 }
 
 export interface PrRef {
@@ -102,6 +105,7 @@ export interface TaskRecord {
   goalId?: string | null
   retargetPending?: boolean
   retargetBaseRef?: string | null
+  retargetRemote?: string | null
   mergedAt?: number | null
   mergeCommit?: string | null
   mergeBaseBranch?: string | null

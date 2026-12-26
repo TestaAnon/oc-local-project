@@ -77,6 +77,7 @@ class FakeGh {
   jobsByRun: Record<string, any[]> = {}
   externalCheckRuns: any[] = []
   externalStatuses: any[] = []
+  externalPaginated = false
   threads: any[] = []
   viewer = "TestaAnon"
   failRunList = false
@@ -112,10 +113,16 @@ class FakeGh {
     if (a[0] === "run" && a[1] === "view") {
       return this.ok(JSON.stringify({ jobs: this.jobsByRun[a[2]] ?? [] }))
     }
-    if (a[0] === "api" && a[1]?.includes("/check-runs")) {
+    if (a[0] === "api" && a.some((x) => x.includes("/check-runs"))) {
+      if (this.externalPaginated) {
+        return this.ok(JSON.stringify([{ total_count: 1, check_runs: [{ name: "other-page", conclusion: "success" }] }, { total_count: 1, check_runs: this.externalCheckRuns }]))
+      }
       return this.ok(JSON.stringify({ check_runs: this.externalCheckRuns }))
     }
-    if (a[0] === "api" && a[1]?.includes("/statuses")) {
+    if (a[0] === "api" && a.some((x) => x.includes("/statuses"))) {
+      if (this.externalPaginated) {
+        return this.ok(JSON.stringify([[{ context: "other-status", state: "success" }], this.externalStatuses]))
+      }
       return this.ok(JSON.stringify(this.externalStatuses))
     }
     if (a[0] === "api" && a[1] === "graphql") {
@@ -246,6 +253,58 @@ describe("PR sync and merge", () => {
     expect(res.ci.cancelled).toContain("matrix-sibling")
     expect(res.threads.unresolvedNoReply).toEqual([])
     expect(t.ctx.prompts.length).toBe(1) // only the spawn kickoff; no steer
+  })
+
+  test("paginated external base checks excuse PR failures and malformed run lists stay unclassified", async () => {
+    const t = await setupPr("externalpages")
+    t.fake.checks = [{ name: "Vercel CI", workflow: "", bucket: "fail", state: "FAILURE" }]
+    t.fake.externalPaginated = true
+    t.fake.externalCheckRuns = [{ name: "Vercel CI", conclusion: "failure" }]
+    const pass = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(pass.ok).toBe(true)
+    expect(pass.action).toBe("ready")
+    expect(pass.ci.baseFailing).toContain("Vercel CI")
+    expect(pass.ci.unclassifiedFailing).toEqual([])
+    // A non-array gh run list response is an error, not an excuse or a crash.
+    const t2 = await setupPr("badrunlist")
+    t2.fake.checks = [{ name: "unit", workflow: "CI", event: "pull_request", bucket: "fail", state: "FAILURE" }]
+    t2.fake.runsByWorkflow["CI"] = { unexpected: true } as any
+    const bad = await t2.service.prAction(t2.caller, { slug: t2.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(bad.ok).toBe(true)
+    expect(bad.action).toBe("unclassified_ci")
+    expect(bad.ci.unclassifiedFailing).toContain("unit")
+    expect(bad.ci.prOnlyFailing).toEqual([])
+    expect(t2.ctx.prompts.length).toBe(1)
+  })
+
+  test("observed MERGED during sync records the merge, removes watches, and retargets children", async () => {
+    const t = await setupPr("observedmerged")
+    const child = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Child task", goal: "follow up", doneBar: "done", parentId: "PRT-1" }],
+    })
+    expect(child.ok).toBe(true)
+    const childId = child.tasks?.[0]?.id ?? child.created?.[0]?.id
+    expect(childId).toBe("PRT-2")
+    const watch = await t.service.watchAction(t.caller, { slug: t.slug, action: "add_pr", taskId: "PRT-1", pr: 1 })
+    expect(watch.ok).toBe(true)
+    t.fake.pr.state = "MERGED"
+    t.fake.pr.mergedAt = "2026-12-26T10:00:00.000Z"
+    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(res.ok).toBe(true)
+    expect(res.action).toBe("merged")
+    expect(res.merged).toBe(true)
+    expect(res.childrenMarkedForRetarget).toContain("PRT-2")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const parent = state.tasks.find((x: any) => x.id === "PRT-1")
+    const kid = state.tasks.find((x: any) => x.id === "PRT-2")
+    expect(parent.pr.mergedAt).toBe(Date.parse("2026-12-26T10:00:00.000Z"))
+    expect(parent.mergeBaseBranch).toBe("main")
+    expect(kid.retargetPending).toBe(true)
+    expect(kid.retargetBaseRef).toBe("main")
+    expect(kid.retargetRemote).toBe("origin")
+    expect(state.watches.some((w: any) => w.kind === "pr" && !w.ended)).toBe(false)
   })
 
   test("draft PR and no-checks-reported are not ready", async () => {

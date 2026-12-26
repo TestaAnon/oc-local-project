@@ -74,8 +74,21 @@ export async function buildKickoff(input: {
   lines.push(`- Store docs: ${toPosix(path.join(storeDir, "docs"))}/`)
   lines.push(`- Store internal: ${toPosix(path.join(storeDir, "internal"))}/`)
   if (task.pr?.number) lines.push(`- Pull request: #${task.pr.number}${task.pr.url ? ` (${task.pr.url})` : ""}`)
-  if (task.parentId) lines.push(`- Parent task: ${task.parentId}${task.retargetPending ? " (its pull request merged; retarget this task to the base branch as the follow-up instructions say)" : ""}`)
+  if (task.parentId) lines.push(`- Parent task: ${task.parentId}${task.retargetPending ? " (merged; retarget this task to the base branch as the retargeting section says)" : ""}`)
   lines.push("")
+  if (task.retargetPending && task.retargetBaseRef) {
+    lines.push("Parent retargeting:")
+    if (task.retargetRemote) {
+      lines.push(
+        `Parent task merged. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: run \`git fetch ${task.retargetRemote} "${task.retargetBaseRef}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
+      )
+    } else {
+      lines.push(
+        `Parent task was merged locally. Retarget this child branch to base branch \`${task.retargetBaseRef}\`: merge the local base branch \`${task.retargetBaseRef}\` into your branch (for example \`git merge ${task.retargetBaseRef}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${task.retargetBaseRef}"\`` : ""}. Work in the checkout named in this kickoff; do not create another worktree.`,
+      )
+    }
+    lines.push("")
+  }
   if (task.joins && task.joins.length > 0) {
     lines.push("Joining task:")
     lines.push(`This task joins these slice tasks: ${task.joins.join(", ")}.`)
