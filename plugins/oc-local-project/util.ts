@@ -153,22 +153,22 @@ async function acquireGate(gatePath: string, waitMs = 5000): Promise<{ handle: f
       try {
         const st = await fsp.stat(gatePath)
         if (Date.now() - st.mtimeMs > 30000) {
-          // Move a stale gate aside atomically; only delete it when the moved file is the stale one we saw.
-          let oldToken = ""
-          try {
-            oldToken = String(JSON.parse(await fsp.readFile(gatePath, "utf8"))?.token ?? "")
-          } catch {}
+          // Move the gate aside first, then judge staleness from that exact file's mtime. If a fresh gate
+          // replaced the stale one just before the rename, restore it without overwriting any newer gate.
           const aside = `${gatePath}.stale-${crypto.randomBytes(4).toString("hex")}`
           try {
             await fsp.rename(gatePath, aside)
-            let movedToken = ""
-            try {
-              movedToken = String(JSON.parse(await fsp.readFile(aside, "utf8"))?.token ?? "")
-            } catch {}
-            if (oldToken && movedToken && oldToken !== movedToken) {
-              await fsp.rename(aside, gatePath).catch(() => {})
-            } else {
+            const moved = await fsp.stat(aside).catch(() => null)
+            if (moved && Date.now() - moved.mtimeMs > 30000) {
               await fsp.rm(aside, { force: true }).catch(() => {})
+            } else {
+              try {
+                await fsp.link(aside, gatePath)
+                await fsp.rm(aside, { force: true }).catch(() => {})
+              } catch {
+                // Another waiter created a gate while the fresh gate was aside; leave that gate intact.
+                await fsp.rm(aside, { force: true }).catch(() => {})
+              }
             }
           } catch {}
         }

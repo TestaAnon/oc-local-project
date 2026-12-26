@@ -1593,6 +1593,7 @@ export class ProjectService {
         const stoppedReason = worker.stoppedReason ?? (worker.pending?.line?.startsWith("stopped") ? worker.pending.line : null)
         const checkoutBlocked = Boolean(stoppedReason && /checked out at the shared workspace/i.test(stoppedReason))
         if (checkoutBlocked) {
+          worker.notifyPending = null
           task.archiveStopped = true
           stoppedTasks.push(task.id)
           if (worker.status === "running" || worker.status === "starting") {
@@ -1698,7 +1699,7 @@ export class ProjectService {
       }
       for (const t of state.tasks) {
         if (t.status === "In Progress" && t.awaitingOwner && t.worker?.notifyPending) {
-          t.worker.notifyPending.nextAt = Math.min(t.worker.notifyPending.nextAt, now)
+          if (t.worker.notifyPending.nextAt > now + 150_000) t.worker.notifyPending.nextAt = now
         }
       }
       const resumeTasks: { taskId: string; spawn: boolean }[] = []
@@ -1847,7 +1848,7 @@ export class ProjectService {
       }
       for (const t of state.tasks) {
         if (t.status === "In Progress" && t.awaitingOwner && t.worker?.notifyPending) {
-          t.worker.notifyPending.nextAt = Math.min(t.worker.notifyPending.nextAt, now)
+          if (t.worker.notifyPending.nextAt > now + 150_000) t.worker.notifyPending.nextAt = now
         }
       }
       const resumeTasks: { taskId: string; spawn: boolean }[] = []
@@ -3978,9 +3979,6 @@ export class ProjectService {
       if (state.ownerStop) return { ok: false, merged: false, error: "The project is stopped. Continue it before merging." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, merged: false, error: `Task '${args.taskId}' was not found.` }
-      if (task.status !== "For Review") {
-        return { ok: false, merged: false, error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
-      }
       if (task.pr?.number || task.pr?.url) {
         const label = task.pr.number ? `#${task.pr.number}` : task.pr.url
         return {
@@ -4001,6 +3999,9 @@ export class ProjectService {
           childrenMarkedForRetarget: [],
           message: `Task ${task.id} was already recorded as merged.`,
         }
+      }
+      if (task.status !== "For Review") {
+        return { ok: false, merged: false, error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
       }
       const now = Date.now()
       const markChildren = (baseRef: string | null) => this.markChildrenForRetargetLocked(state, task, baseRef, null, now)
