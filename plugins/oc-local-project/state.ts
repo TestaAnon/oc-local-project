@@ -173,6 +173,7 @@ export interface ProjectState {
   name: string
   prefix: string
   workspace: string
+  completedJoins?: string[]
   extraWorkspaces: string[]
   archived: boolean
   ownerStop: boolean

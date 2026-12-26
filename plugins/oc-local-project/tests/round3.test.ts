@@ -930,6 +930,44 @@ describe("round 3 audit fixes and features", () => {
     expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("unique-done-path.txt")
   })
 
+  test("a subscription prompt due before expiry still fires when its first tick is after expiry", async () => {
+    const t = await setup("lateexpiry")
+    const sub = await t.service.watchAction(t.caller, {
+      slug: t.slug,
+      action: "add_subscription",
+      label: "late",
+      prompt: "LATE_PROMPT",
+      trigger: { type: "every", every: "1 hour" },
+      expires: "in 10 minutes",
+    })
+    expect(sub.ok).toBe(true)
+    const file = path.join(t.store, "state.json")
+    const state = JSON.parse(await fsp.readFile(file, "utf8"))
+    const w = state.watches.find((x: any) => x.id === sub.watch.id)
+    const now = Date.now()
+    w.nextDueAt = now - 60_000
+    w.expiresAt = now - 10_000
+    await fsp.writeFile(file, JSON.stringify(state, null, 2))
+    const fired = await t.service.fireTimer(t.slug, w.id, w.nextDueAt)
+    expect(fired.fired).toBe(true)
+    expect(t.ctx.synthetics[t.ctx.synthetics.length - 1].text).toContain("LATE_PROMPT")
+    expect(t.ctx.synthetics[t.ctx.synthetics.length - 1].text).not.toContain("expired and ended")
+    const expiryTick = await t.service.fireTimer(t.slug, w.id, w.expiresAt)
+    expect(expiryTick.fired).toBe(true)
+    expect(expiryTick.transition).toBe("expired")
+  })
+
+  test("unarchive from a new owner session updates the coordinator session", async () => {
+    const t = await setup("unarchcoord")
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "archive" })
+    const newer: Caller = { sessionID: "ses_new_coord", location: t.repo }
+    t.ctx.sessions.set("ses_new_coord", { id: "ses_new_coord", location: { directory: t.repo }, time: { created: Date.now() } })
+    const un = await t.service.projectAction(newer, { slug: t.slug, action: "unarchive" })
+    expect(un.ok).toBe(true)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.coordinatorSessionID).toBe("ses_new_coord")
+  })
+
   test("add_decision records decisions and non-worker answers respect archive/stop guards", async () => {
     const t = await setup("decisionguard")
     const add = await t.service.taskAction(t.caller, { slug: t.slug, action: "add_decision", text: "use approach A" })

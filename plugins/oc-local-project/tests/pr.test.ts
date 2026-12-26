@@ -400,6 +400,31 @@ describe("PR sync and merge", () => {
     expect(allowed.ready).toBe(true)
   })
 
+  test("a Done task still records an externally merged PR and retargets children", async () => {
+    const t = await setupPr("donemerged")
+    const child = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Child task", goal: "follow up", doneBar: "done", parentId: "PRT-1" }],
+    })
+    expect(child.ok).toBe(true)
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", "PRT-1")
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    await t.service.onIdle(t.spawn.worker.sessionID)
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: "PRT-1", status: "Done" })
+    t.fake.pr.state = "MERGED"
+    t.fake.pr.mergedAt = "2026-12-26T12:00:00.000Z"
+    const res = await t.service.prAction(t.caller, { slug: t.slug, action: "sync", taskId: "PRT-1", pr: 1 })
+    expect(res.ok).toBe(true)
+    expect(res.action).toBe("merged")
+    expect(res.merged).toBe(true)
+    expect(res.childrenMarkedForRetarget).toContain("PRT-2")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks.find((x: any) => x.id === "PRT-1").pr.mergedAt).toBeGreaterThan(0)
+    expect(state.tasks.find((x: any) => x.id === "PRT-2").retargetPending).toBe(true)
+  })
+
   test("draft PR and no-checks-reported are not ready", async () => {
     const t = await setupPr("draft")
     t.fake.pr.isDraft = true

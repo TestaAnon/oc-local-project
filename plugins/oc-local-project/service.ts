@@ -523,6 +523,7 @@ export class ProjectService {
       const task = this.taskById(state, taskId)
       if (!task) return { found: false, watches: [], children: [], baseRef: baseRef || null, mergedAt, alreadyMerged: false }
       const wasMerged = Boolean(task.pr?.mergedAt)
+      const hadRetargetBase = Boolean(task.pr?.baseRef || task.mergeBaseBranch)
       const beforeSnap = JSON.stringify({ pr: task.pr ?? null, mb: task.mergeBaseBranch ?? null, ma: task.mergedAt ?? null })
       const r = await this.removePrWatchesForTaskLocked(state, task.id)
       task.pr = {
@@ -537,8 +538,8 @@ export class ProjectService {
       task.updatedAt = Date.now()
       // Mark children only on the first observation, so re-syncing an already merged PR does not re-arm a
       // retarget flag that the child's kickoff or steer already consumed.
-      const retargetBase = baseRef || task.mergeBaseBranch || null
-      const children = wasMerged || !retargetBase
+      const retargetBase = baseRef || task.pr?.baseRef || task.mergeBaseBranch || null
+      const children = (wasMerged && hadRetargetBase) || !retargetBase
         ? []
         : this.markChildrenForRetargetLocked(state, task, retargetBase, remote ?? "origin", Date.now())
       const changed = beforeSnap !== JSON.stringify({ pr: task.pr ?? null, mb: task.mergeBaseBranch ?? null, ma: task.mergedAt ?? null })
@@ -1038,7 +1039,7 @@ export class ProjectService {
     repo: string,
   ): Promise<void> {
     const plan = state.overnight?.planFile
-    if (!plan) return
+    if (!plan || !state.overnight?.inEffect) return
     const file = path.isAbsolute(plan) ? plan : path.join(store.dir, plan)
     try {
       if (!(await exists(file))) return
@@ -1298,7 +1299,9 @@ export class ProjectService {
         arr.push(t)
         byGoal.set(t.goalId, arr)
       }
+      const completedJoins = new Set(state.completedJoins ?? [])
       for (const [goalId, tasks] of byGoal.entries()) {
+        if (completedJoins.has(goalId)) continue
         const active = tasks.filter((t) => t.status !== "Canceled")
         if (active.length < 2) continue
         if (!active.every((t) => t.status === "For Review" || t.status === "Done")) continue
@@ -1669,6 +1672,7 @@ export class ProjectService {
     const resumedParents: { taskId: string; error?: string }[] = []
     const phase = await this.withProject(slug, async (state, store) => {
       state.archived = false
+      if (caller.sessionID) state.coordinatorSessionID = caller.sessionID
       const now = Date.now()
       const problem = await this.workspaceProblem(state, store.dir)
       const bindings = await writeAllBindings(store.dir, state)
@@ -1829,6 +1833,7 @@ export class ProjectService {
       if (state.archived) return { error: "The project is archived. Unarchive it before continuing." as string, resumeTasks: [] as string[] }
       const wasStopped = state.ownerStop
       state.ownerStop = false
+      if (caller.sessionID) state.coordinatorSessionID = caller.sessionID
       const now = Date.now()
       const problem = await this.workspaceProblem(state, store.dir)
       if (problem) {
@@ -2119,6 +2124,10 @@ export class ProjectService {
         task.ownerQuestion = null
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.checkoutBlocker = null
+        if (task.goalId && (task.joins ?? []).length > 0) {
+          state.completedJoins = [...new Set([...(state.completedJoins ?? []), task.goalId])]
+        }
         task.updatedAt = now
         for (const w of state.watches) {
           if (isPrWatch(w) && w.taskId === task.id) {
@@ -2152,6 +2161,7 @@ export class ProjectService {
         task.ownerQuestion = null
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.checkoutBlocker = null
         task.updatedAt = now
         for (const w of state.watches) {
           if (isPrWatch(w) && w.taskId === task.id) {
@@ -2240,6 +2250,11 @@ export class ProjectService {
         return true
       })
       if (movable.length === 0) return { ok: true, moved: [], message: "No eligible Done tasks to archive." }
+      for (const t of movable) {
+        if (t.goalId && (t.joins ?? []).length > 0) {
+          state.completedJoins = [...new Set([...(state.completedJoins ?? []), t.goalId])]
+        }
+      }
       const lines = movable.map((t) => {
         const bits = [`- ${dateString()} — ${t.id} ${t.title}`]
         if (t.worker) bits.push(`worker ${t.worker.name} attempt ${t.worker.attempt}`)
@@ -3566,6 +3581,34 @@ export class ProjectService {
     if (!Number.isInteger(prNum) || prNum <= 0) return { ok: false, error: "A positive pull request number (pr) is required." }
     const repo = args.repo ? absPath(String(args.repo)) : task0.pr?.repo || task0.repo || initial.state.workspace
     if (task0.status === "Done" || task0.status === "Canceled") {
+      const closedView = await this.ghPrView(repo, prNum)
+      if (closedView.ok && String(closedView.data.state ?? "").toUpperCase() === "MERGED") {
+        const closedBase = String(closedView.data.baseRefName ?? "")
+        const post = await this.recordPrMerged(
+          slug,
+          task0.id,
+          prNum,
+          repo,
+          closedBase,
+          closedView.data.mergedAt,
+          `PR #${prNum} is MERGED (observed for ${task0.status} task ${task0.id}).`,
+        )
+        return {
+          ok: true,
+          action: "merged",
+          merged: true,
+          alreadyMerged: post.alreadyMerged,
+          prState: "MERGED",
+          pr: prNum,
+          taskId: task0.id,
+          head: String(closedView.data.headRefOid ?? ""),
+          baseRef: post.baseRef || closedBase || null,
+          mergedAt: post.mergedAt,
+          removedWatches: post.watches,
+          childrenMarkedForRetarget: post.children,
+          message: `PR #${prNum} is MERGED. Recorded the merge${post.children.length ? ` and marked child task(s) ${post.children.join(", ")} for retargeting` : ""}.`,
+        }
+      }
       const removed = await this.withProject(slug, async (state, store) => {
         const r = await this.removePrWatchesForTaskLocked(state, task0.id)
         if (r.length) await this.writeProjectDocs(store, state)
@@ -3889,7 +3932,7 @@ export class ProjectService {
       if (ready) {
         t.issueHead = null
         t.issueTokens = []
-        t.issueRedirects = 0
+        t.conflictHead = null
         if (t.pr) t.pr = { ...t.pr, number: prNum, baseRef }
         else t.pr = { number: prNum, baseRef }
         t.updatedAt = Date.now()
@@ -5055,7 +5098,9 @@ export class ProjectService {
         const normalDue = expiry !== null && (watch.nextDueAt === null || expiry < watch.nextDueAt) ? expiry : watch.nextDueAt
         const expected = watch.retryAt ?? normalDue
         if (expected !== dueAt) return { kind: "skip" as const, skipped: "stale timer" }
-        const expired = expiry !== null && (now >= expiry || dueAt >= expiry)
+        // Decide expiry by which event this timer represents, not wall-clock now: a prompt due before
+        // expiry must still fire once late (after server downtime or lock wait), then the expiry timer ends it.
+        const expired = expiry !== null && dueAt >= expiry
         if (expired) {
           text = `oc-local-project wake: subscription "${watch.name}" expired and ended. Tell the owner it ended; no workflow runs.`
           description = "oc-local-project subscription ended"
