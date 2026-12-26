@@ -14,4 +14,7 @@ permissions:
   - action: codemode
     resource: "*"
     effect: deny
+  - action: oc_lp
+    resource: "*"
+    effect: deny
 ---
