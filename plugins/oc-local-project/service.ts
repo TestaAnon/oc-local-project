@@ -1361,10 +1361,24 @@ export class ProjectService {
         overnight: state.overnight ?? null,
       }
     })
-    if (!wake && result && (result as any).archived === false && (result as any).ownerStop === false) {
-      for (const t of (result as any).tasks ?? []) {
+    if (result && (result as any).archived === false && (result as any).ownerStop === false) {
+      const found = await this.reconcileIdleWorkers(slug).catch(() => [])
+      if (found.length) reconciled.push(...found)
+    }
+    if (reconciled.length > 0 && result && typeof result === "object") (result as any).reconciled = reconciled
+    return result
+  }
+
+  async reconcileIdleWorkers(onlySlug?: string): Promise<any[]> {
+    const all = await loadAllStates(this.dataDir)
+    const reconciled: any[] = []
+    for (const { slug, state } of all) {
+      if (onlySlug && slug !== onlySlug) continue
+      if (state.archived || state.ownerStop) continue
+      for (const t of state.tasks) {
+        if (t.status !== "In Progress") continue
         const w = t.worker
-        if (t.status !== "In Progress" || !w || !w.sessionID) continue
+        if (!w || !w.sessionID) continue
         const staleFinishing = w.status === "finishing" && Date.now() - (w.finishingSince ?? 0) > 60_000
         if (w.status !== "starting" && w.status !== "running" && !staleFinishing) continue
         try {
@@ -1381,8 +1395,7 @@ export class ProjectService {
         }
       }
     }
-    if (reconciled.length > 0 && result && typeof result === "object") (result as any).reconciled = reconciled
-    return result
+    return reconciled
   }
 
   private async armedWatches(state: ProjectState): Promise<any[]> {
@@ -2017,6 +2030,9 @@ export class ProjectService {
     const action = String(args?.action ?? "list")
     const ref = await this.resolveProjectRef(args?.slug, caller)
     const slug = ref.slug
+    if (action === "list" || action === "get" || action === "set_status") {
+      await this.reconcileIdleWorkers(slug).catch(() => {})
+    }
     if (action === "list") {
       const { state, store } = await this.currentState(slug)
       return { ok: true, project: projectSummary(state), tasks: state.tasks.map(taskDisplay), store: toPosix(store.dir) }

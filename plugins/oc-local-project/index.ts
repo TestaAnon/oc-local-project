@@ -162,6 +162,13 @@ export default Plugin.define({
         console.error("[oc-local-project] notification retry error:", err)
       }
       if (disposed) return
+      // A missed session-idle hook self-heals by checking idle worker sessions on the sweep.
+      try {
+        await service.reconcileIdleWorkers()
+      } catch (err) {
+        console.error("[oc-local-project] idle reconciliation error:", err)
+      }
+      if (disposed) return
       // Re-scan so watches added by another OpenCode location/window are picked up even when this instance
       // has no local event, and missed timers are re-armed promptly.
       await syncTimers()

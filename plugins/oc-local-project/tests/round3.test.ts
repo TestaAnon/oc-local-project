@@ -1022,4 +1022,36 @@ describe("round 3 audit fixes and features", () => {
     expect(spawn.ok).toBe(true)
     expect(spawn.worker.name).toBe(`W-1 ${taskId} Depth pass`)
   })
+
+  test("attach wake:true and task list reconcile a missed session-idle hook", async () => {
+    const t = await setup("healwake")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const doneFile = path.join(t.repo, ".opencode", "local-project-done", taskId)
+    await fsp.mkdir(path.dirname(doneFile), { recursive: true })
+    await fsp.writeFile(doneFile, "none\n", "utf8")
+    const info = t.ctx.sessions.get(sid)
+    info.time = { created: Date.now() - 5000, busy: Date.now() - 1000, idle: Date.now() - 500 }
+    // No onIdle hook is called; attach wake:true must discover the idle worker itself.
+    const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: true })
+    expect(attached.reconciled?.some((r: any) => r.taskId === taskId && r.workerStatus === "finished")).toBe(true)
+    let state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("finished")
+    expect(state.tasks[0].worker.handledLine).toBe("none")
+
+    const t2 = await setup("heallist")
+    const task2 = `${t2.prefix}-1`
+    const spawn2 = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: task2 })
+    const done2 = path.join(t2.repo, ".opencode", "local-project-done", task2)
+    await fsp.mkdir(path.dirname(done2), { recursive: true })
+    await fsp.writeFile(done2, "none\n", "utf8")
+    const info2 = t2.ctx.sessions.get(spawn2.worker.sessionID)
+    info2.time = { created: Date.now() - 5000, busy: Date.now() - 1000, idle: Date.now() - 500 }
+    const listed = await t2.service.taskAction(t2.caller, { slug: t2.slug, action: "list" })
+    expect(listed.ok).toBe(true)
+    state = JSON.parse(await fsp.readFile(path.join(t2.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("finished")
+    expect(state.tasks[0].worker.handledLine).toBe("none")
+  })
 })
