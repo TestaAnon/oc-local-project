@@ -313,14 +313,21 @@ function workerIsActive(worker: WorkerRecord | null | undefined): boolean {
   return !!worker && (worker.status === "starting" || worker.status === "running" || worker.status === "finishing")
 }
 
+function looksLikeStubReport(text: string | null | undefined): boolean {
+  const t = (text ?? "").trim()
+  return !t || t.length < 500 || !t.includes("\n")
+}
+
 function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRecord, doneLine: string | null): string {
+  const reportPath = `internal/${task.id}.md`
+  const notesNote = `Note: ${reportPath} is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; coordinator notes added with oc_lp_task action "add_note" are kept in internal/${task.id}-coordinator.md.`
   if (worker.status === "finished") {
     return (
       `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
-      `Report:\n${truncate(worker.report || "(no report text)", 3000)}\n\n` +
+      `Report (first 500 chars; full report in ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
       `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill. Run the checks before moving ${task.id} to For Review; if they fail or quality is short, call oc_lp_worker steer with the failure detail.\n` +
-      `Note: internal/${task.id}.md is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; keep coordinator notes under docs/ or another filename.`
+      notesNote
     )
   }
   if (task.awaitingOwner) {
@@ -328,19 +335,26 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
       `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped with an owner question.\n` +
       `Done line: ${doneLine}\n` +
       `Question: ${task.ownerQuestion}\n` +
-      `Report:\n${truncate(worker.report || "(no report text)", 2000)}\n\n` +
+      `Report (first 500 chars; full report in ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
       `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and ask the owner this question. Do not steer or replace the worker until the owner answers.`
     )
   }
+  const stub = !doneLine && looksLikeStubReport(worker.report)
+  const reportHeader = stub
+    ? "Report (last message — no report written):"
+    : `Report (first 500 chars; full report in ${reportPath}):`
+  const repeated = !doneLine && (task.noDoneStops ?? 0) >= 2
   return (
     `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
     `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
     `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
-    `Report:\n${truncate(worker.report || "(no report text)", 2500)}\n\n` +
+    `${reportHeader}\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
+    (repeated
+      ? `This looks like a repeated no-done-line stop; consider oc_lp_worker action "replace" with a fresh concise session instead of steering this one.\n`
+      : "") +
     (task.stoppedByOwner
       ? `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }), then call oc_lp_project action "stop" so the project is paused cleanly, tell the owner it is stopped, and send no steer until the owner says continue.`
-      : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.\n` +
-        `Note: internal/${task.id}.md is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; keep coordinator notes under docs/ or another filename.`)
+      : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.\n` + notesNote)
   )
 }
 
@@ -388,6 +402,7 @@ export class ProjectService {
   public readonly dataDir: string
   public readonly templatesDir: string
   private readonly ghRunner?: ServiceConfig["ghRunner"]
+  private readonly lastExecutionError = new Map<string, string>()
 
   constructor(
     public readonly ctx: any,
@@ -396,6 +411,24 @@ export class ProjectService {
     this.dataDir = absPath(config?.dataDir ?? defaultDataDir())
     this.templatesDir = absPath(config?.templatesDir ?? path.join(import.meta.dir, "templates"))
     this.ghRunner = config?.ghRunner
+  }
+
+  recordExecutionEvent(event: any): void {
+    const type = String(event?.type ?? "")
+    const sessionID = String(event?.data?.sessionID ?? "")
+    if (!sessionID) return
+    if (type === "session.execution.failed") {
+      const text = formatSessionError(event?.data?.error)
+      if (text) {
+        this.lastExecutionError.set(sessionID, text)
+        if (this.lastExecutionError.size > 500) {
+          const oldest = this.lastExecutionError.keys().next().value
+          if (oldest) this.lastExecutionError.delete(oldest)
+        }
+      }
+    } else if (type === "session.execution.succeeded" || type === "session.execution.interrupted") {
+      this.lastExecutionError.delete(sessionID)
+    }
   }
 
   private async runGh(repo: string, args: string[], options: { timeoutMs?: number } = {}) {
@@ -912,6 +945,10 @@ export class ProjectService {
     if (action === "remove_workspace") return this.removeWorkspace(caller, args ?? {})
     if (action === "write_bindings") return this.writeBindingsAction(caller, args ?? {})
     if (action === "set_worker_model") return this.setWorkerModel(caller, args ?? {})
+    if (action === "add_decision") {
+      const ref = await this.resolveProjectRef(args?.slug, caller)
+      return this.addDecision(caller, ref.slug, args ?? {})
+    }
     throw new Error(`Unknown project action '${action}'.`)
   }
 
@@ -2106,17 +2143,28 @@ export class ProjectService {
       return { ok: true, project: projectSummary(state), tasks: state.tasks.map(taskDisplay), store: toPosix(store.dir) }
     }
     if (action === "get") {
-      const { state } = await this.currentState(slug)
+      const { state, store } = await this.currentState(slug)
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
-      let reportFile = await readText(this.reportPath(storePaths(this.dataDir, slug), task.id))
-      return { ok: true, project: projectSummary(state), task: taskDisplay(task), reportFile: reportFile ?? null, worker: taskWorkerSummary(task) }
+      let reportFile = await readText(this.reportPath(store, task.id))
+      const coordinatorNotesFile = path.join(store.internal, `${task.id}-coordinator.md`)
+      const coordinatorNotes = await readText(coordinatorNotesFile)
+      return {
+        ok: true,
+        project: projectSummary(state),
+        task: taskDisplay(task),
+        reportFile: reportFile ?? null,
+        coordinatorNotesFile: toPosix(coordinatorNotesFile),
+        coordinatorNotes: coordinatorNotes ?? null,
+        worker: taskWorkerSummary(task),
+      }
     }
     if (action === "create") return this.createTasks(caller, slug, args)
     if (action === "update") return this.updateTask(caller, slug, args)
     if (action === "set_status") return this.setTaskStatus(caller, slug, args)
     if (action === "answer") return this.answerTask(caller, slug, args)
     if (action === "add_decision") return this.addDecision(caller, slug, args)
+    if (action === "add_note") return this.addTaskNote(caller, slug, args)
     if (action === "archive_done") return this.archiveDoneTasks(caller, slug, args)
     throw new Error(`Unknown task action '${action}'.`)
   }
@@ -2376,6 +2424,26 @@ export class ProjectService {
     })
   }
 
+  private async addTaskNote(caller: Caller, slug: string, args: any): Promise<ToolResult> {
+    const text = String(args?.text ?? args?.note ?? "").trim()
+    if (!text) return { ok: false, error: "note text is required." }
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before adding task notes." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before adding task notes." }
+      const task = this.taskById(state, String(args.taskId ?? ""))
+      if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
+      const file = path.join(store.internal, `${task.id}-coordinator.md`)
+      await ensureDir(store.internal)
+      const existing = (await readText(file)) ?? ""
+      const header = existing ? "" : `# Coordinator notes for ${task.id}\n\n`
+      const line = `- ${new Date().toISOString()} ${text.replace(/\r?\n/g, " ")}\n`
+      await fsp.writeFile(file, `${existing}${header}${line}`, "utf8")
+      task.updatedAt = Date.now()
+      await this.writeProjectDocs(store, state)
+      return { ok: true, taskId: task.id, notesFile: toPosix(file), note: text }
+    })
+  }
+
   private async addDecision(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const text = String(args.text ?? args.decision ?? "").trim()
     if (!text) return { ok: false, error: "text is required." }
@@ -2613,6 +2681,7 @@ export class ProjectService {
       task.branch = branch
       task.sharedBranch = sharedBranch
       task.relocationRequeued = false
+      task.noDoneStops = 0
       task.issueHead = null
       task.issueTokens = []
       task.issueRedirects = 0
@@ -2975,6 +3044,7 @@ export class ProjectService {
         task.status = "In Progress"
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.noDoneStops = 0
         task.issueHead = null
         task.issueTokens = []
         task.issueRedirects = 0
@@ -5040,7 +5110,7 @@ export class ProjectService {
     let reply = ""
     const convoMessages = await this.sessionMessages(sessionID)
     reply = lastAssistantText(convoMessages)
-    const sessionError = lastSessionError(convoMessages)
+    const sessionError = lastSessionError(convoMessages) || this.lastExecutionError.get(sessionID) || ""
     const runningBackground = runningBackgroundFromMessages(convoMessages)
 
     // Phase 2: record the result and a durable notification outbox entry, then release the lock before notifying.
@@ -5070,6 +5140,12 @@ export class ProjectService {
         }
       }
       worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
+      if (doneLine) task.noDoneStops = 0
+      else {
+        const reportText = String(worker.report ?? "").trim()
+        const realReport = reportText.length > 0 && !looksLikeStubReport(reportText)
+        task.noDoneStops = realReport ? 0 : (task.noDoneStops ?? 0) + 1
+      }
       if (!existingReport && worker.report) {
         await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
       }

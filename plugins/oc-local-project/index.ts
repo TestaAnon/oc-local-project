@@ -82,6 +82,22 @@ export default Plugin.define({
   id: "oc-local-project",
   async setup(ctx) {
     const service = new ProjectService(ctx, { templatesDir: path.join(here, "templates") })
+    const eventController = new AbortController()
+    const subscribeEvents = (ctx as any).event?.subscribe
+    if (typeof subscribeEvents === "function") {
+      void (async () => {
+        try {
+          for await (const event of subscribeEvents.call((ctx as any).event, {
+            types: ["session.execution.failed", "session.execution.succeeded", "session.execution.interrupted"],
+            signal: eventController.signal,
+          })) {
+            service.recordExecutionEvent(event)
+          }
+        } catch (err) {
+          if (!eventController.signal.aborted) console.error("[oc-local-project] event subscription error:", err)
+        }
+      })()
+    }
     const timers = new Map<string, { dueAt: number; handle: any }>()
     let syncBusy = false
     let syncAgain = false
@@ -250,7 +266,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?, parentId?, goalId?, tag?}], gitName?, gitEmail?, initGit?) persists the store and Queued tasks before the git identity check, so a git identity/initial-commit failure leaves the project in place with a warning (a git init failure still prevents creation); attach (slug?, wake?: boolean, newWorkspace?) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; on an owner turn it records this session as coordinator, relocates a store whose workspace is home/missing/foreign to a new folder (or newWorkspace; relocation waits while active tasks exist, and a named newWorkspace is used as given unless it is home, a root, a file, or bound to another project), recovers checkout blockers and hold branches, and returns checkoutRecovery, relocation, per-task checkoutBlocker/holdBranch/unhandledDoneLine/retargetPending, reconciled, joinReady, userPreferences, pendingInitialCommits; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, backing up old notes/handoff/preferences and writing the plugin-aware preferences template; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace (path; non-git or missing paths are recorded and stay Queued until they are git checkouts) / remove_workspace (path); write_bindings (slug?); set_worker_model (model: 'provider/model#variant' | {providerID,id,variant?} | null, tag? — sets the project default worker model when tag is omitted, or a per-tag model mapping for tasks with that tag; cleared with null). Worker model selection at spawn/replacement is explicit model > tag mapping > project default > worker agent model > coordinator session model. The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
+          "Manage a local project store, bindings, and project lifecycle. Actions: list (archived?: boolean) also reports legacy stores that have project.json but no state.json; create (slug, workspace, tasks?: [{title, goal?, doneBar?, constraints?, form?: 'worktree'|'shared', repo?, pr?, shipPr?, joins?, parentId?, goalId?, tag?}], gitName?, gitEmail?, initGit?) persists the store and Queued tasks before the git identity check, so a git identity/initial-commit failure leaves the project in place with a warning (a git init failure still prevents creation); attach (slug?, wake?: boolean, newWorkspace?) — call at the start of each coordinator turn, wake true for synthetic oc-local-project wake notices; on an owner turn it records this session as coordinator, relocates a store whose workspace is home/missing/foreign to a new folder (or newWorkspace; relocation waits while active tasks exist, and a named newWorkspace is used as given unless it is home, a root, a file, or bound to another project), recovers checkout blockers and hold branches, and returns checkoutRecovery, relocation, per-task checkoutBlocker/holdBranch/unhandledDoneLine/retargetPending, reconciled, joinReady, userPreferences, pendingInitialCommits; status (slug?) is a true read-only view and does not change coordinator ownership or bindings; import (slug) migrates a legacy project.json/notes.md store into the plugin format, backing up old notes/handoff/preferences and writing the plugin-aware preferences template; archive / unarchive (slug?); stop / continue (owner stop and resume, slug?); add_workspace (path; non-git or missing paths are recorded and stay Queued until they are git checkouts) / remove_workspace (path); write_bindings (slug?); add_decision (text; alias of oc_lp_task add_decision); set_worker_model (model: 'provider/model#variant' | {providerID,id,variant?} | null, tag? — sets the project default worker model when tag is omitted, or a per-tag model mapping for tasks with that tag; cleared with null). Worker model selection at spawn/replacement is explicit model > tag mapping > project default > worker agent model > coordinator session model. The plugin owns state.json, notes.md, handoff.md, task records, timers, and worker lifecycle.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
@@ -258,7 +274,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update tasks in a local project. Actions: list; get (taskId) returns the task, worker state, pending done line, report, and reportFile; create (tasks: [{title, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, joins?, parentId?, goalId?, tag?}]); update (taskId, patch: {title?, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, doc?, joins?, parentId?, goalId?, tag? (single-item tags accepted; unknown patch fields are rejected)}); set_status (taskId, status: 'For Review'|'Done'|'Canceled'); answer (taskId, answer) resumes a worker with the owner's answer or records a non-worker decision; add_decision (text); archive_done (taskIds?) appends eligible Done rows to archived.md and removes them from the tracker (default: Done rows with no checkout, no kept branches, and no attached watch). Use set_status For Review only after checks pass.",
+          "Inspect and update tasks in a local project. Actions: list; get (taskId) returns the task, worker state, pending done line, report, reportFile, coordinatorNotesFile, and coordinatorNotes; create (tasks: [{title, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, joins?, parentId?, goalId?, tag?}]); update (taskId, patch: {title?, goal?, doneBar?, constraints?, form?, repo?, pr?, shipPr?, doc?, joins?, parentId?, goalId?, tag? (single-item tags accepted; unknown patch fields are rejected)}); set_status (taskId, status: 'For Review'|'Done'|'Canceled'); answer (taskId, answer) resumes a worker with the owner's answer or records a non-worker decision; add_decision (text); add_note (taskId, text) appends a persistent coordinator note to internal/<TASK-ID>-coordinator.md (separate from the worker report slot, which rotates to <TASK-ID>-attempt-<N>.md); archive_done (taskIds?) appends eligible Done rows to archived.md and removes them from the tracker (default: Done rows with no checkout, no kept branches, and no attached watch). Use set_status For Review only after checks pass.",
         options: { permission: "oc_lp" },
         input: inputSchema(),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
@@ -310,6 +326,7 @@ export default Plugin.define({
     console.log("[oc-local-project] plugin ready")
 
     return () => {
+      eventController.abort()
       disposed = true
       if (periodicHandle) {
         clearInterval(periodicHandle)

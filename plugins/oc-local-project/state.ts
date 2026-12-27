@@ -90,6 +90,7 @@ export interface TaskRecord {
   parentId?: string | null
   joins?: string[]
   tag?: string | null
+  noDoneStops?: number
   awaitingOwner?: boolean
   ownerQuestion?: string | null
   archiveStopped?: boolean

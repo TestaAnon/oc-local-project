@@ -1,6 +1,6 @@
 # oc-local-project
 
-Current plugin version: **0.3.4**.
+Current plugin version: **0.3.5**.
 
 A local, non-cloud version of the Grok Build Projects workflow for OpenCode V2 (tested on 2.6.7+). The session that starts it becomes the coordinator of a local project: it keeps a persistent store on disk, binds the workspace so later sessions pick the project up, and delegates product work to background worker subagents.
 
@@ -116,8 +116,8 @@ Stores live in `<opencode data>/local-projects/<slug>/` (`opencode debug paths` 
 
 | Tool | Actions |
 | --- | --- |
-| `oc_lp_project` | `list`, `create`, `attach`, `status` (read-only), `import` (migrate legacy store), `archive`, `unarchive`, `stop`, `continue`, `add_workspace`, `remove_workspace`, `write_bindings` |
-| `oc_lp_task` | `list`, `get`, `create`, `update`, `set_status`, `answer`, `add_decision`, `archive_done` |
+| `oc_lp_project` | `list`, `create`, `attach`, `status` (read-only), `import` (migrate legacy store), `archive`, `unarchive`, `stop`, `continue`, `add_workspace`, `remove_workspace`, `write_bindings`, `set_worker_model`, `add_decision` (alias) |
+| `oc_lp_task` | `list`, `get`, `create`, `update`, `set_status`, `answer`, `add_decision`, `add_note`, `archive_done` |
 | `oc_lp_worker` | `spawn`, `steer`, `replace`, `result` |
 | `oc_lp_watch` | `list`, `add_pr`, `add_subscription`, `pause`, `resume`, `remove`, `set_report`, `clear_report` |
 | `oc_lp_pr` | `sync`, `merge`, `merge_local` |

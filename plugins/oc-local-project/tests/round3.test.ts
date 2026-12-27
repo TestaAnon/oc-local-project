@@ -1255,5 +1255,68 @@ describe("round 3 audit fixes and features", () => {
     const text2 = t2.ctx.prompts[t2.ctx.prompts.length - 1].text
     expect(text2).not.toContain("PR workflow:\n# Ship")
     expect(text2).toContain("PR workflow:\nUse when")
+    expect(text).toContain("isolate per-task user-data")
+  })
+
+  test("no-done-line stops surface execution errors, stub labels, and a repeated-stop replace hint", async () => {
+    const t = await setup("nodonehint")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const sf = path.join(t.store, "state.json")
+    const makeIdle = async () => {
+      t.ctx.sessions.get(sid).time = { created: Date.now() - 10_000, busy: Date.now() - 2_000, idle: Date.now() - 1_000 }
+      const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+      s.tasks[0].worker.runningSince = Date.now() - 30_000
+      await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    }
+    await makeIdle()
+    t.ctx.contexts.set(sid, [{ type: "assistant", content: [{ type: "text", text: "still retrying" }] }])
+    t.service.recordExecutionEvent({
+      type: "session.execution.failed",
+      data: {
+        sessionID: sid,
+        error: { type: "provider.invalid-request", message: "request contains 6 videos, exceeding the maximum of 5 allowed" },
+      },
+    })
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "list" })
+    let state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.stoppedReason).toContain("provider.invalid-request")
+    expect(state.tasks[0].noDoneStops).toBe(1)
+    const firstWake = t.ctx.synthetics[t.ctx.synthetics.length - 1].text
+    expect(firstWake).toContain("request contains 6 videos")
+    expect(firstWake).toContain("Report (last message — no report written)")
+    expect(firstWake).not.toContain("repeated no-done-line stop")
+
+    const steer = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId, message: "try again" })
+    expect(steer.ok).toBe(true)
+    t.ctx.contexts.set(sid, [{ type: "assistant", content: [{ type: "text", text: "stopped again" }] }])
+    await makeIdle()
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "list" })
+    state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].noDoneStops).toBe(2)
+    const secondWake = t.ctx.synthetics[t.ctx.synthetics.length - 1].text
+    expect(secondWake).toContain("repeated no-done-line stop")
+    expect(secondWake).toContain("replace")
+    expect(secondWake).toContain("fresh concise session")
+  })
+
+  test("add_note stores persistent coordinator notes and project add_decision is accepted", async () => {
+    const t = await setup("notesalias")
+    const taskId = `${t.prefix}-1`
+    const decision = await t.service.projectAction(t.caller, { slug: t.slug, action: "add_decision", text: "project alias decision" })
+    expect(decision.ok).toBe(true)
+    const note = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "add_note",
+      taskId,
+      text: "Reviewer verified the logs; do not overwrite this with the next attempt report.",
+    })
+    expect(note.ok).toBe(true)
+    expect(note.notesFile).toContain(`${taskId}-coordinator.md`)
+    const got = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    expect(got.coordinatorNotes).toContain("Reviewer verified the logs")
+    const st = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(st.decisions.some((d: any) => d.text === "project alias decision")).toBe(true)
   })
 })
