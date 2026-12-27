@@ -731,9 +731,10 @@ export class ProjectService {
 
   private nextWorkerName(state: ProjectState, task: TaskRecord, requested?: string): string {
     if (requested && requested.trim()) {
-      const m = /^W-(\d+)\b/.exec(requested.trim())
+      const raw = requested.trim()
+      const m = /^W-(\d+)\b/.exec(raw) ?? /\(W-(\d+)\)/.exec(raw)
       if (m) state.nextWorker = Math.max(state.nextWorker, Number(m[1]) + 1)
-      return requested.trim()
+      return raw
     }
     const n = state.nextWorker
     state.nextWorker = n + 1
@@ -755,12 +756,14 @@ export class ProjectService {
       if (!stripped) break
     }
     const words = cleanedTitle
-      .replace(/[^A-Za-z0-9 ]+/g, " ")
-      .split(/\s+/)
-      .filter(Boolean)
+      .replace(/[^A-Za-z0-9 -]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .split(" ")
+      .filter((w) => w && w !== "-")
       .slice(0, 4)
       .join(" ")
-    return `W-${n} ${task.id} ${words || "task"}`.trim()
+    return `${task.id} (W-${n}) ${words || "task"}`.trim()
   }
 
   private async branchForTask(repo: string, taskId: string): Promise<string | null> {

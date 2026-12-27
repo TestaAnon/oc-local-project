@@ -15,6 +15,15 @@ export async function loadTemplate(templatesDir: string, name: string): Promise<
   return text ?? ""
 }
 
+function stripLeadingHeading(text: string): string {
+  const lines = text.trim().split(/\r?\n/)
+  while (lines.length > 0 && /^#\s+/.test(lines[0])) {
+    lines.shift()
+    while (lines.length > 0 && lines[0].trim() === "") lines.shift()
+  }
+  return lines.join("\n").trim()
+}
+
 export async function buildKickoff(input: {
   templatesDir: string
   storeDir: string
@@ -42,9 +51,9 @@ export async function buildKickoff(input: {
     "<TOKEN>": String(token),
     "<DONE-FILE>": doneFile,
   }
-  const workersText = fill(workersTpl.trim(), values)
-  const boundariesText = boundariesTpl.trim()
-  const shipText = shipTpl.trim()
+  const workersText = stripLeadingHeading(fill(workersTpl.trim(), values))
+  const boundariesText = stripLeadingHeading(boundariesTpl.trim())
+  const shipText = stripLeadingHeading(shipTpl.trim())
 
   const lines: string[] = []
   lines.push(`You are ${workerName} on task ${task.id}. You are a worker. The attempt token is ${token}.`)
@@ -68,7 +77,14 @@ export async function buildKickoff(input: {
   lines.push("Task context:")
   lines.push(`- Task id: ${task.id}`)
   lines.push(`- Checkout: ${checkout}`)
-  lines.push(`- Branch: ${branch || "(currently checked out branch)"}${task.form === "worktree" ? ` (worktree branch coord/${task.id})` : " (shared checkout)"}`)
+  const branchText = branch || "(currently checked out branch)"
+  const branchNote =
+    task.form === "worktree"
+      ? branch === `coord/${task.id}`
+        ? " (worktree)"
+        : ` (worktree branch coord/${task.id})`
+      : " (shared checkout)"
+  lines.push(`- Branch: ${branchText}${branchNote}`)
   lines.push(`- Shared repository: ${task.repo}`)
   lines.push(`- Done file: ${doneFile}`)
   lines.push(`- Store docs: ${toPosix(path.join(storeDir, "docs"))}/`)

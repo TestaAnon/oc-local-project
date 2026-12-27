@@ -236,7 +236,7 @@ describe("round 3 audit fixes and features", () => {
     t.ctx.failCreate = false
     const retry = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "SPA-1" })
     expect(retry.ok).toBe(true)
-    expect(retry.worker.name.startsWith("W-1 ")).toBe(true)
+    expect(retry.worker.name.startsWith("SPA-1 (W-1)")).toBe(true)
   })
 
   test("approved initial commit is persisted even when a later spawn precondition fails", async () => {
@@ -629,7 +629,7 @@ describe("round 3 audit fixes and features", () => {
     })
     const attached = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false })
     expect(attached.reconciled.some((r: any) => r.taskId === "REC-1" && r.workerStatus === "finished")).toBe(true)
-    expect(t.ctx.synthetics.some((s: any) => s.text.includes("worker W-1 REC-1") && s.text.includes("finished"))).toBe(true)
+    expect(t.ctx.synthetics.some((s: any) => s.text.includes("worker REC-1 (W-1)") && s.text.includes("finished"))).toBe(true)
     const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "REC-1" })
     expect(get.task.worker.status).toBe("finished")
     expect(get.task.worker.pending.line).toBe("none")
@@ -1020,7 +1020,7 @@ describe("round 3 audit fixes and features", () => {
     const taskId = `${t.prefix}-1`
     const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
     expect(spawn.ok).toBe(true)
-    expect(spawn.worker.name).toBe(`W-1 ${taskId} Depth pass`)
+    expect(spawn.worker.name).toBe(`${taskId} (W-1) Depth pass`)
   })
 
   test("attach wake:true and task list reconcile a missed session-idle hook", async () => {
@@ -1229,5 +1229,31 @@ describe("round 3 audit fixes and features", () => {
     expect(state2.tasks[0].worker.status).toBe("stopped")
     expect(state2.tasks[0].worker.stoppedReason).toContain("Model unavailable")
     expect(t2.ctx.synthetics[t2.ctx.synthetics.length - 1].text).toContain("Model unavailable")
+  })
+
+  test("kickoff avoids duplicate section headings, repeated branch labels, and stripped hyphens", async () => {
+    const t = await setup("formatkick", {
+      tasks: [{ title: "LAB-14 Research pilot", goal: "g", doneBar: "5", constraints: "c" }],
+    })
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    expect(spawn.ok).toBe(true)
+    const text = t.ctx.prompts[t.ctx.prompts.length - 1].text
+    expect(text).not.toContain("Workers rules:\n# Workers")
+    expect(text).not.toContain("Boundaries:\n# Boundaries")
+    expect(text).toContain("Workers rules:\n- You are")
+    expect(text).toContain("Boundaries:\n- The coordinator")
+    expect(text).toContain(`Branch: coord/${taskId} (worktree)`)
+    expect(text).not.toContain(`worktree branch coord/${taskId}`)
+    expect(text).toContain("Done bar: 5")
+    expect(spawn.worker.name).toBe(`${taskId} (W-1) LAB-14 Research pilot`)
+
+    const t2 = await setup("formatship", { tasks: [{ title: "Ship it", goal: "g", doneBar: "d", shipPr: true }] })
+    const task2 = `${t2.prefix}-1`
+    const spawn2 = await t2.service.workerAction(t2.caller, { slug: t2.slug, action: "spawn", taskId: task2 })
+    expect(spawn2.ok).toBe(true)
+    const text2 = t2.ctx.prompts[t2.ctx.prompts.length - 1].text
+    expect(text2).not.toContain("PR workflow:\n# Ship")
+    expect(text2).toContain("PR workflow:\nUse when")
   })
 })
