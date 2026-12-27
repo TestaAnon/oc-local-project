@@ -388,7 +388,7 @@ describe("audit fixes", () => {
     expect(created.ok).toBe(true)
     const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "COE-2" })
     expect(spawn.ok).toBe(true)
-    expect(t.ctx.prompts[0].text).toContain("Done bar: 5")
+    expect(t.ctx.prompts[0].text).toContain("Done bar:\n5")
     expect(t.ctx.prompts[0].text).toContain("123")
     expect(t.ctx.prompts[0].text).toContain("7")
   })

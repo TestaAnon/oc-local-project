@@ -1245,7 +1245,7 @@ describe("round 3 audit fixes and features", () => {
     expect(text).toContain("Boundaries:\n- The coordinator")
     expect(text).toContain(`Branch: coord/${taskId} (worktree)`)
     expect(text).not.toContain(`worktree branch coord/${taskId}`)
-    expect(text).toContain("Done bar: 5")
+    expect(text).toContain("Done bar:\n5")
     expect(spawn.worker.name).toBe(`${taskId} (W-1) LAB-14 Research pilot`)
 
     const t2 = await setup("formatship", { tasks: [{ title: "Ship it", goal: "g", doneBar: "d", shipPr: true }] })
