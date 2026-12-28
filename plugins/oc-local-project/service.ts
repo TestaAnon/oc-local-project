@@ -467,14 +467,37 @@ function watchIsEnded(w: WatchRecord): boolean {
   return Boolean((w as any).ended)
 }
 
+interface SharedGrokClientEntry {
+  client: GrokClientLike
+  owner: string
+}
+
+interface SharedGrokTurnEntry {
+  attempt: number
+  owner: string
+}
+
+interface SharedGrokRegistry {
+  clients: Map<string, SharedGrokClientEntry>
+  pendingTurns: Map<string, SharedGrokTurnEntry>
+}
+
+const SHARED_GROK_KEY = Symbol.for("oc-local-project.grok-registry.v1")
+
+function sharedGrokRegistry(): SharedGrokRegistry {
+  const g = globalThis as any
+  if (!g[SHARED_GROK_KEY]) {
+    g[SHARED_GROK_KEY] = { clients: new Map(), pendingTurns: new Map() } as SharedGrokRegistry
+  }
+  return g[SHARED_GROK_KEY] as SharedGrokRegistry
+}
+
 export class ProjectService {
   public readonly dataDir: string
   public readonly templatesDir: string
   private readonly ghRunner?: ServiceConfig["ghRunner"]
   private readonly grokConfig?: GrokRuntimeConfig
   private readonly lastExecutionError = new Map<string, string>()
-  private readonly grokClients = new Map<string, GrokClientLike>()
-  private readonly grokPendingTurns = new Map<string, number>()
   private readonly instanceId = crypto.randomBytes(6).toString("hex")
   private disposed = false
 
@@ -488,12 +511,45 @@ export class ProjectService {
     this.grokConfig = config?.grok
   }
 
+  private sharedGrok(): SharedGrokRegistry {
+    return sharedGrokRegistry()
+  }
+
+  private grokKey(sessionID: string): string {
+    const base = process.platform === "win32" ? this.dataDir.toLowerCase() : this.dataDir
+    return `${base}\0${sessionID}`
+  }
+
+  private getGrokClient(sessionID: string): GrokClientLike | null {
+    return this.sharedGrok().clients.get(this.grokKey(sessionID))?.client ?? null
+  }
+
+  private removeGrokClient(sessionID: string, expected?: GrokClientLike): SharedGrokClientEntry | null {
+    const shared = this.sharedGrok()
+    const key = this.grokKey(sessionID)
+    const entry = shared.clients.get(key)
+    if (!entry) return null
+    if (expected && entry.client !== expected) return null
+    shared.clients.delete(key)
+    shared.pendingTurns.delete(key)
+    return entry
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true
-    const clients = [...this.grokClients.values()]
-    this.grokClients.clear()
-    this.grokPendingTurns.clear()
-    await Promise.allSettled(clients.map((c) => c.close()))
+    const shared = this.sharedGrok()
+    const toClose: GrokClientLike[] = []
+    for (const [key, entry] of [...shared.clients.entries()]) {
+      if (entry.owner !== this.instanceId) continue
+      shared.clients.delete(key)
+      const pending = shared.pendingTurns.get(key)
+      if (pending?.owner === this.instanceId) shared.pendingTurns.delete(key)
+      toClose.push(entry.client)
+    }
+    for (const [key, pending] of [...shared.pendingTurns.entries()]) {
+      if (pending.owner === this.instanceId) shared.pendingTurns.delete(key)
+    }
+    await Promise.allSettled(toClose.map((c) => c.close()))
   }
 
   private parseWorkerRuntime(input: any): { ok: true; runtime: WorkerRuntime | null } | { ok: false; error: string } {
@@ -566,12 +622,18 @@ export class ProjectService {
     model?: { providerID: string; id: string; variant?: string } | null
   }): Promise<GrokClientLike> {
     if (this.disposed) throw new Error("service is disposed")
+    const shared = this.sharedGrok()
     if (opts.sessionID) {
-      const existing = this.grokClients.get(opts.sessionID)
-      if (existing?.alive) return existing
+      const key = this.grokKey(opts.sessionID)
+      const existing = shared.clients.get(key)
+      if (existing?.client.alive) {
+        existing.owner = this.instanceId
+        return existing.client
+      }
       if (existing) {
-        this.grokClients.delete(opts.sessionID)
-        await existing.close().catch(() => {})
+        shared.clients.delete(key)
+        shared.pendingTurns.delete(key)
+        await existing.client.close().catch(() => {})
       }
     }
     const client = await startGrokSession({
@@ -584,13 +646,17 @@ export class ProjectService {
       env: this.grokConfig?.env,
       requestTimeoutMs: this.grokConfig?.requestTimeoutMs ?? 60_000,
     })
-    this.grokClients.set(client.sessionID, client)
+    shared.clients.set(this.grokKey(client.sessionID), { client, owner: this.instanceId })
     return client
   }
 
   private startGrokPrompt(slug: string, taskId: string, sessionID: string, attempt: number, prompt: string, client: GrokClientLike): void {
     const turn = client.prompt(prompt)
-    this.grokPendingTurns.set(sessionID, attempt)
+    const shared = this.sharedGrok()
+    const key = this.grokKey(sessionID)
+    const entry = shared.clients.get(key)
+    if (entry) entry.owner = this.instanceId
+    shared.pendingTurns.set(key, { attempt, owner: this.instanceId })
     void turn.then(
       (res: GrokTurnResult) => {
         void this.finishGrokTurn(sessionID, attempt, { reply: res?.text ?? "" })
@@ -608,16 +674,17 @@ export class ProjectService {
     } catch (err) {
       console.error("[oc-local-project] Grok turn finalization error:", err)
     } finally {
-      if (this.grokPendingTurns.get(sessionID) === attempt) this.grokPendingTurns.delete(sessionID)
+      const shared = this.sharedGrok()
+      const key = this.grokKey(sessionID)
+      if (shared.pendingTurns.get(key)?.attempt === attempt) shared.pendingTurns.delete(key)
     }
   }
 
   private async closeGrokClient(sessionID: string, waitMs = 2_000): Promise<{ ok: boolean; error?: string }> {
-    const client = this.grokClients.get(sessionID)
-    if (!client) return { ok: true }
-    this.grokClients.delete(sessionID)
+    const removed = this.removeGrokClient(sessionID)
+    if (!removed) return { ok: true }
     try {
-      await client.interrupt(waitMs)
+      await removed.client.interrupt(waitMs)
       return { ok: true }
     } catch (err: any) {
       return { ok: false, error: String(err?.message ?? err) }
@@ -1743,12 +1810,14 @@ export class ProjectService {
         const w = t.worker
         if (!w || !w.sessionID || workerRuntimeOf(w) !== "grok-cli") continue
         if (w.status !== "starting" && w.status !== "running" && w.status !== "finishing") continue
-        const client = this.grokClients.get(w.sessionID)
-        if (client?.alive || this.grokPendingTurns.get(w.sessionID) === w.attempt) continue
+        const shared = this.sharedGrok()
+        const key = this.grokKey(w.sessionID)
+        const client = shared.clients.get(key)?.client
+        if (client?.alive || shared.pendingTurns.get(key)?.attempt === w.attempt) continue
         if (w.runtimePid && w.runtimePid !== process.pid && isProcessAlive(w.runtimePid)) continue
         if (client && !client.alive) {
-          this.grokClients.delete(w.sessionID)
-          await client.close().catch(() => {})
+          const removed = this.removeGrokClient(w.sessionID, client)
+          if (removed) await removed.client.close().catch(() => {})
         }
         try {
           const r = await this.finalizeGrokTurn(
@@ -3078,7 +3147,7 @@ export class ProjectService {
       worker.pending = null
       try {
         if (runtime === "grok-cli") {
-          const client = this.grokClients.get(sessionID)
+          const client = this.getGrokClient(sessionID)
           if (!client?.alive) throw new Error("Grok worker process is not running")
           this.startGrokPrompt(slug, task.id, sessionID, token, kickoff, client)
         } else {
@@ -3447,7 +3516,7 @@ export class ProjectService {
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} worker replaced by ${workerName}.`)
         try {
           if (replacementRuntime === "grok-cli") {
-            const client = this.grokClients.get(newSessionID)
+            const client = this.getGrokClient(newSessionID)
             if (!client?.alive) throw new Error("Grok replacement process is not running")
             this.startGrokPrompt(slug, task.id, newSessionID, token, kickoff, client)
           } else {
@@ -3508,7 +3577,7 @@ export class ProjectService {
       let grokCancelledActive = false
       try {
         if (workerRuntime === "grok-cli") {
-          let client = this.grokClients.get(worker.sessionID)
+          let client = this.getGrokClient(worker.sessionID)
           if (!client?.alive) {
             client = await this.startGrokClient({ cwd: checkout, model: this.grokModelForWorker(worker), sessionID: worker.sessionID })
           }
@@ -3516,8 +3585,7 @@ export class ProjectService {
             const settled = await client.cancelTurn(30_000)
             grokCancelledActive = true
             if (!settled) {
-              this.grokClients.delete(worker.sessionID)
-              await client.close().catch(() => {})
+              await this.closeGrokClient(worker.sessionID, 0)
               client = await this.startGrokClient({ cwd: checkout, model: this.grokModelForWorker(worker), sessionID: worker.sessionID })
             }
           }
@@ -5628,7 +5696,9 @@ export class ProjectService {
         return { done: true as const, result: { ok: true, handled: false, reason: `worker status is ${worker.status}` } }
       }
       if (options?.lost) {
-        if (this.grokClients.get(sessionID)?.alive || this.grokPendingTurns.get(sessionID) === attempt) {
+        const shared = this.sharedGrok()
+        const key = this.grokKey(sessionID)
+        if (shared.clients.get(key)?.client.alive || shared.pendingTurns.get(key)?.attempt === attempt) {
           return { done: true as const, result: { ok: true, handled: false, reason: "Grok worker is running" } }
         }
         if (worker.runtimePid && worker.runtimePid !== process.pid && isProcessAlive(worker.runtimePid)) {

@@ -512,6 +512,55 @@ describe("grok-cli worker runtime", () => {
     expect(t.ctx.synthetics.length).toBe(1)
   })
 
+  test("multiple plugin instances sharing a store keep each other's live Grok workers running", async () => {
+    const t = await setup("grokmulti")
+    const ctx2 = new FakeCtx(t.repo)
+    ctx2.sessions.set("ses_coord", { id: "ses_coord", location: { directory: t.repo } })
+    const service2 = new ProjectService(ctx2 as any, {
+      dataDir: t.dataDir,
+      templatesDir,
+      grok: grokConfig(t.fakeDir, t.logFile),
+    })
+    services.push(service2)
+    const caller2: Caller = { sessionID: "ses_coord", location: t.repo }
+
+    const spawn = await spawnGrok(t)
+    await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 1, "initial prompt")
+
+    // A second plugin instance for another workspace location in the same server process
+    // must see the process-wide live client and must not finalize the worker as lost.
+    expect(await service2.reconcileIdleWorkers()).toEqual([])
+    const listed = await service2.taskAction(caller2, { slug: t.slug, action: "list" })
+    expect(listed.ok).toBe(true)
+    await sleep(100)
+    expect(ctx2.synthetics.length).toBe(0)
+    const live = await readState(t.store)
+    expect(live.tasks[0].worker.status).toBe("running")
+    expect(live.tasks[0].worker.sessionID).toBe(spawn.worker.sessionID)
+
+    // The other instance can also steer the worker through the shared client.
+    const steer = await service2.workerAction(caller2, {
+      slug: t.slug,
+      action: "steer",
+      taskId: t.taskId,
+      message: "Steer from the second plugin instance.",
+    })
+    expect(steer.ok).toBe(true)
+    expect(steer.token).toBe(2)
+    expect(steer.worker.status).toBe("running")
+    await waitForLogCount(t.logFile, (e) => e.type === "prompt-cancel", 1, "cancel from second instance")
+    await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 2, "steer from second instance")
+    await sleep(100)
+    expect(ctx2.synthetics.length).toBe(0)
+    expect(t.ctx.synthetics.length).toBe(0)
+
+    await writeDone(t.repo, t.taskId, "none")
+    await waitForWorker(t.store, t.taskId, (w) => w.status === "finished" && w.attempt === 2, "steered finish")
+    await waitFor(() => ctx2.synthetics.length === 1, "second instance wake")
+    expect(ctx2.synthetics[0].text).toContain("finished")
+    expect(t.ctx.synthetics.length).toBe(0)
+  })
+
   test("a lost Grok worker after restart produces one stopped wake and can resume by session id", async () => {
     const t = await setup("groklost")
     const spawn = await spawnGrok(t)
