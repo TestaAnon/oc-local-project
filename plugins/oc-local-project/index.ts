@@ -28,6 +28,7 @@ const properties: Record<string, any> = {
   workspace: property(),
   workerName: property(),
   agent: property(),
+  runtime: nullable({ type: "string", enum: ["opencode", "grok-cli", "grok"] }),
   model: nullable({ anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] }),
   pr: nullable({ anyOf: [{ type: "number" }, { type: "string" }, { type: "object", additionalProperties: true }] }),
   tasks: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
@@ -265,15 +266,15 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), add_decision (text). Details: oc-local-project skill.",
+          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), set_worker_runtime (runtime: opencode|grok-cli), add_decision (text). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "model", "tag", "text", "decision"]),
+        input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "runtime", "model", "tag", "text", "decision"]),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
       })
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update project tasks. Actions: list, get (taskId; includes full report and coordinator notes), create (tasks), update (taskId, patch), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
+          "Inspect and update project tasks. Actions: list, get (taskId; includes full report and coordinator notes), create (tasks), update (taskId, patch; runtime may be opencode|grok-cli), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds"]),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
@@ -281,9 +282,9 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_worker",
         description:
-          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, workerName?), replace (same as steer with replace=true), result/get (taskId; full report). Model order: explicit > tag mapping > project default > worker agent > coordinator. Details: oc-local-project skill.",
+          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, runtime?: opencode|grok-cli, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, runtime?, workerName?), replace (same as steer with replace=true), result/get (taskId; full report). OpenCode is the default runtime; grok-cli uses the Grok Build CLI subscription via ACP and accepts grok/grok-4.7#high or xai/grok-4.7#high models. Model order: explicit > tag mapping > project default > worker agent > coordinator (OpenCode only). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace"]),
+        input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "runtime", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace"]),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
       })
       editor.add({
@@ -327,6 +328,7 @@ export default Plugin.define({
     return () => {
       eventController.abort()
       disposed = true
+      void service.dispose().catch(() => {})
       if (periodicHandle) {
         clearInterval(periodicHandle)
         periodicHandle = null

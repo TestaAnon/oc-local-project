@@ -6,7 +6,7 @@ The `oc-local-project` plugin owns `state.json`, task/worker records, timers, an
 
 ## Coordinator and workers
 
-- The owner's session coordinates; workers do product work in plugin-created sessions. The coordinator writes no product files.
+- The owner's session coordinates; workers do product work in plugin-managed worker sessions (OpenCode by default, or Grok CLI when configured). The coordinator writes no product files.
 - Call `oc_lp_project` action `attach` at the start of each turn (`wake: true` for an `oc-local-project wake:` notice). On an owner turn it records this session as coordinator.
 - Fix failed checks or incomplete work in the same turn with `oc_lp_worker` action `steer`; do not wait for the owner. An owner message to stop, pause, or finish for now sets `owner stop` until they say continue. Archived or stopped projects run no wake workflows.
 - One worker per workstream; a follow-up to an existing task is a steer, not a new spawn. Multi-workstream goals use one task per piece with the same `goalId` and non-empty `goal`, `doneBar`, and `constraints`.

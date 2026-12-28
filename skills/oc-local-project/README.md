@@ -1,10 +1,10 @@
 # oc-local-project
 
-An OpenCode V2 port of [TestaAnon/local-project](https://github.com/TestaAnon/local-project) and a local, non-cloud version of Grok Build Projects tailored for OpenCode. The session that starts it becomes the coordinator of a local project: a companion OpenCode plugin keeps the store on disk, binds workspaces so later sessions pick the project up, and manages worker sessions, timers, and cleanup. All product work is delegated to background worker subagents.
+An OpenCode V2 port of [TestaAnon/local-project](https://github.com/TestaAnon/local-project) and a local, non-cloud version of Grok Build Projects tailored for OpenCode. The session that starts it becomes the coordinator of a local project: a companion OpenCode plugin keeps the store on disk, binds workspaces so later sessions pick the project up, and manages worker sessions, timers, and cleanup. All product work is delegated to plugin-managed worker sessions (OpenCode by default, or Grok CLI via ACP when configured).
 
 ## Installed files
 
-- `~/.config/opencode/plugins/oc-local-project/` — the native OpenCode plugin. It owns `state.json`, generated `notes.md` and `handoff.md`, task and worker records, attempt tokens, redirect counts, child sessions, timers/subscriptions, PR checks, cleanup, and the kickoff templates under `templates/`.
+- `~/.config/opencode/plugins/oc-local-project/` — the native OpenCode plugin. It owns `state.json`, generated `notes.md` and `handoff.md`, task and worker records, attempt tokens, redirect counts, worker sessions (OpenCode child sessions or Grok Build CLI ACP sessions), timers/subscriptions, PR checks, cleanup, and the kickoff templates under `templates/`.
 - `~/.config/opencode/skills/oc-local-project/SKILL.md` and `README.md` — the coordinator skill (policy, judgment, and how to use the plugin tools).
 - `~/.config/opencode/commands/oc-local-project.md` — the `/oc-local-project` command.
 - `~/.config/opencode/agents/oc-local-project.md` — the coordinator agent. Edits are denied by default, with allow rules for the store under `.local/share/opencode/local-projects/` and `~/.local/share/opencode/local-projects/`, the binding file, done files, `.gitignore`, and `.git/info/exclude`. Its prompt loads the skill for natural-language requests and when a binding file applies.
@@ -34,19 +34,19 @@ The plugin's tools are gated by the `oc_lp` permission and are intended for the 
 
 | Tool | Purpose |
 | --- | --- |
-| `oc_lp_project` | Create/list/attach projects, read-only `status`, `import` a legacy prose store, archive/unarchive, owner stop/continue, add/remove extra workspaces, write bindings. |
+| `oc_lp_project` | Create/list/attach projects, read-only `status`, `import` a legacy prose store, archive/unarchive, owner stop/continue, add/remove extra workspaces, write bindings, set worker model/runtime. |
 | `oc_lp_task` | Queue, inspect, and update tasks; accept, cancel, answer owner questions, record decisions, archive eligible Done rows to `archived.md`. |
-| `oc_lp_worker` | Spawn a worker into a worktree, steer/resume/answer it, or replace it after two redirects; handles attempt tokens, reports, and rollback. |
+| `oc_lp_worker` | Spawn a worker into a worktree on the OpenCode or Grok CLI runtime, steer/resume/answer it, or replace it after two redirects; handles attempt tokens, reports, and rollback. |
 | `oc_lp_watch` | Local timers for keep-ready PR watches, subscriptions, and overnight report time. |
 | `oc_lp_pr` | PR readiness check (merge tree, CI vs base including external checks, review-thread replies, conflict/issue redirects), guarded PR merge with merge-queue confirmation, and local branch merge without a PR. |
 | `oc_lp_cleanup` | Remove finished worktrees/branches, prune missing registrations, report/remove stale directories, and remove dead extra workspaces. |
 
 Key differences from a prose-only port:
 
-- **Native sessions instead of `subagent` calls.** The plugin creates child sessions with `ctx.session.create` (at the task repository), starts them with `ctx.session.prompt`, steers them through the same API, and interrupts them with `ctx.session.interrupt`. Another coordinator session can continue the same worker.
+- **Native sessions instead of `subagent` calls.** For the default `opencode` runtime, the plugin creates child sessions with `ctx.session.create` (at the task repository), starts them with `ctx.session.prompt`, steers them through the same API, and interrupts them with `ctx.session.interrupt`. For the opt-in `grok-cli` runtime, it runs `grok agent --always-approve --no-leader stdio` in the task checkout over ACP JSON-RPC, sends prompts/steers on the same session (cancelling an active turn first), resumes via `session/load`, and closes the process on stop/archive/cancel/replace. Both runtimes share the done-file/report/wake contract. Another coordinator session can continue the same worker.
 - **Plugin-owned timers instead of shell sleepers or automations.** Timers live in the OpenCode server process and wake the coordinator with `ctx.session.synthetic`. Active timers are re-armed from `state.json` when the plugin loads; a recurring slot missed while OpenCode was closed fires once late, then follows its next slot. Nothing runs while OpenCode is closed.
 - **Structured state instead of hand-edited Watching rows.** `state.json` is the single source of truth; `notes.md` and `handoff.md` are generated views.
-- **Stateful worker completion.** The plugin's `experimental.idle` hook reads the worker's done file and final report, files the report under `internal/`, and wakes the coordinator with a structured `oc-local-project wake:` message. Cancelled or replaced workers do not wake it.
+- **Stateful worker completion.** The plugin's `experimental.idle` hook (OpenCode workers) or ACP turn completion (Grok CLI workers) reads the worker's done file and final report, files the report under `internal/`, and wakes the coordinator with a structured `oc-local-project wake:` message. Cancelled or replaced workers do not wake it.
 - **Worktree setup is automatic.** The coordinator passes the task and repository; the plugin handles git identity, the initial commit/secret guard, worktree creation/recovery, the `coord/<TASK-ID>` branch, and the kickoff text.
 - **Best-effort limits remain.** Plugin timers run while the OpenCode server runs. Worktree removal and branch deletion still follow safe git rules and ask for owner confirmation when a branch is unmerged or a worktree has uncommitted work.
 

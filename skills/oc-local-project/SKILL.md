@@ -3,14 +3,14 @@ name: oc-local-project
 description: >
   Start or resume a local OpenCode project: this session becomes the coordinator,
   keeps a shared store and structured task state through the oc-local-project plugin,
-  and delegates work to background worker subagents. Use when the user runs
+  and delegates work to plugin-managed worker sessions. Use when the user runs
   /oc-local-project, or when a bound workspace's instructions point at its store.
 disable-model-invocation: true
 ---
 
 # Local project
 
-You are the coordinator. Workers do product work in child sessions created by the `oc-local-project` plugin, which owns `state.json`, tasks, workers, timers, PR checks, cleanup, and generated docs. Use `oc_lp_*` tools; never hand-edit plugin-owned files or write product files. Workers deny `oc_lp`.
+You are the coordinator. Workers do product work in sessions managed by the `oc-local-project` plugin, which owns `state.json`, tasks, workers, timers, PR checks, cleanup, and generated docs. Workers use OpenCode child sessions by default, or Grok Build CLI ACP sessions when the task/project runtime is `grok-cli`. Use `oc_lp_*` tools; never hand-edit plugin-owned files or write product files. OpenCode workers deny `oc_lp`.
 
 Tools: `oc_lp_project`, `oc_lp_task`, `oc_lp_worker`, `oc_lp_watch`, `oc_lp_pr`, `oc_lp_cleanup`. `preferences.md` in the store holds standing rules/non-negotiables; read it once when the store path is returned or project rules matter.
 
@@ -63,7 +63,7 @@ Confirm every tool call succeeded before replying; report errors instead of inve
 
 ## Worker finish
 
-Idle hook reads done file + last report, files report at `internal/<TASK-ID>.md`, updates state, and wakes with task, worker, done line, first 500 chars (full report: file or `oc_lp_task get`/`worker.pending.report`). Short/single-line no-done-line report labeled `Report (last message — no report written)`; repeated no-done stop suggests `replace`. Coordinator notes: `add_note` → `internal/<TASK-ID>-coordinator.md`; rolling report rotates to `internal/<TASK-ID>-attempt-<N>.md`. Done line = first line of done file; handle once:
+Completion handling (OpenCode idle hook or Grok ACP turn end) reads done file + last report, files report at `internal/<TASK-ID>.md`, updates state, and wakes with task, worker, done line, first 500 chars (full report: file or `oc_lp_task get`/`worker.pending.report`). Short/single-line no-done-line report labeled `Report (last message — no report written)`; repeated no-done stop suggests `replace`. Coordinator notes: `add_note` → `internal/<TASK-ID>-coordinator.md`; rolling report rotates to `internal/<TASK-ID>-attempt-<N>.md`. Done line = first line of done file; handle once:
 
 - **`stopped: owner: <question>`**: Open Question recorded, task stays In Progress. After `attach`, reply with question; don't steer/replace/cancel until answered.
 - **`stopped: owner stop`** (or reason starts `owner stop`): call `stop`, tell owner, no steer until `continue`.
@@ -79,14 +79,15 @@ If owner message/wake arrives while `worker.pending` is set, handle pending resu
 
 ## Tasks, workers, steering
 
-- `spawn` creates/reuses `coord/<TASK-ID>` worktree/branch, prepares checkout, allocates task-first worker name (e.g. `GRA-35 (W-38) Depth pass`) + token, builds kickoff from store principles, creates child session, starts it. Pass `taskId` plus optional `goal, doneBar, constraints, tag, form, repo, shipPr, pr, startPr, start, agent, model, workerName`; never pass worker session id.
+- `spawn` creates/reuses `coord/<TASK-ID>` worktree/branch, prepares checkout, allocates task-first worker name (e.g. `GRA-35 (W-38) Depth pass`) + token, builds kickoff from store principles, starts the worker backend (OpenCode session or Grok ACP session). Pass `taskId` plus optional `goal, doneBar, constraints, tag, form, repo, runtime, shipPr, pr, startPr, start, agent, model, workerName`; never pass worker session id.
+- Runtime: `opencode` (default) or `grok-cli`; order explicit `runtime` > task (create/update patch) > project `workerRuntime` (`set_worker_runtime`) > `opencode`; persists on task; honored only on `spawn`/`replace`, refused on non-replacing `steer`. Grok uses `grok agent --always-approve --no-leader [--model <id>] stdio` in checkout and the same done-file/wake contract; `model` like `grok/grok-4.7#high` or `xai/grok-4.7#high` maps id to `--model` and variant to reasoning effort (none/minimal/low/medium/high/xhigh/max); no model = Grok default; non-Grok project/tag model blocks Grok spawn unless explicit Grok model. Steer cancels an active Grok turn and continues the same session; resume uses `session/load`; failed load falls back to replace on resume/answer.
 - Model: `"provider/model#variant"` or `{providerID,id,variant?}`. Order: explicit `model` → tag mapping (`set_worker_model` tag+model) → project default (model, no tag) → worker agent model → coordinator model. Task `tag` lowercased; single-item `tags` accepted; unknown patch fields rejected; `model:null` clears. `model` honored only on `spawn`/`replace`, refused on non-replacing `steer`. `replace` = `steer` with `replace:true` (optional `message`, default continuation). Worker summaries include effective `model`.
 - Shared-checkout conflict: if `coord/<TASK-ID>` is checked out in shared checkout, clean checkout switches to `hold/<TASK-ID>` (`holdBranch`) and worktree is created; dirty checkout records `checkoutBlocker`, stays Queued, returns `checkout_blocked` + paths. Report paths/wait; later owner-turn `attach` rechecks (`checkoutRecovery`) and clears it, then retry. Hold branch restored/removed on Done/Canceled/cleanup when safe.
 - One worker per workstream; shared `goalId` for one goal's tasks; follow-up is `steer`.
-- `steer` kinds: `corrective` (default), `resume`, `answer`. Corrective increments `redirects`; after two, interrupts and starts fresh worker on same checkout with consolidated kickoff. Resume/answer falls back to fresh worker if old session unreachable. Failure leaves task/done/token/redirects unchanged; report error. Steer refused while waiting owner, finishing result, archived, closed, stopped.
+- `steer` kinds: `corrective` (default), `resume`, `answer`. Corrective increments `redirects`; after two, interrupts and starts fresh worker on same checkout with consolidated kickoff. Resume/answer falls back to fresh worker if old session unreachable (including a failed Grok `session/load`). Failure leaves task/done/token/redirects unchanged; report error. Steer refused while waiting owner, finishing result, archived, closed, stopped.
 - Joins: `joins:[slice ids]` gives kickoff slice branches + merge/conflict/combined-check instructions. If queued integration task exists, update its `joins` before spawning instead of adding another joiner; goals with non-canceled joiner leave `joinReady`. `attach.joinReady` reports groups by `goalId` when all non-canceled pieces of multi-task goal are For Review/Done and no joiner exists.
 - Stacked: continuing open PR → set `parentId`, spawn with `startPr:<parent PR>`; don't store parent PR as child `pr`; record child's PR after it opens. Parent merge (remote/local) marks child `retargetPending`; next steer/kickoff gives fetch/merge/resolve/recheck/push/update-base instructions and clears it.
-- `update` edits `patch` `{pr, doc, tag, joins, parentId, goalId, title, goal, doneBar, constraints, form, repo, shipPr}`. `get` returns full task/worker/pending/report/notes. `add_note` appends coordinator note; `add_decision` works on project/task tools; `archive_done` moves eligible Done rows to `archived.md` (`taskIds?`). `set_status "Canceled"` on In Progress interrupts worker, clears done/pending/state, stops PR watches, releases hold branch when safe.
+- `update` edits `patch` `{pr, doc, tag, joins, parentId, goalId, title, goal, doneBar, constraints, form, repo, shipPr, runtime}`. `get` returns full task/worker/pending/report/notes. `add_note` appends coordinator note; `add_decision` works on project/task tools; `archive_done` moves eligible Done rows to `archived.md` (`taskIds?`). `set_status "Canceled"` on In Progress interrupts worker, clears done/pending/state, stops PR watches, releases hold branch when safe.
 
 ## Pull requests
 
@@ -112,6 +113,6 @@ Owner asks cleanup → `oc_lp_cleanup` with slug. Removes finished worktrees, pr
 
 ## Stop, archive, memory
 
-- `stop` sets owner stop, pauses watches/subscriptions, interrupts running workers, records stopped tasks. `continue` resumes pause and steers stopped non-question tasks. `archive` pauses activity, interrupts workers except owner-question tasks (keeps questions), removes bindings (`removedBindings`), marks archive-stopped tasks. `unarchive` restores bindings/subscriptions; keeps owner stop if present, else resumes archive-stopped tasks. `status` read-only; `attach` records coordinator on owner turns.
+- `stop` sets owner stop, pauses watches/subscriptions, interrupts running workers (closing Grok CLI processes), records stopped tasks. `continue` resumes pause and steers stopped non-question tasks. `archive` pauses activity, interrupts workers except owner-question tasks (keeps questions), removes bindings (`removedBindings`), marks archive-stopped tasks. `unarchive` restores bindings/subscriptions; keeps owner stop if present, else resumes archive-stopped tasks. `status` read-only; `attach` records coordinator on owner turns.
 - Standing rules live in store `preferences.md`; personal rules in `<data>/local-projects/_user/preferences.md` (show when returned; copy only after later approval). Owner correction becomes dated project rule same turn.
 - `docs/` owner, `internal/` evidence/scratch, `media/` clips. Never hand-edit `notes.md`, `handoff.md`, or `state.json`. Clips: separate task/worker who didn't make change; clip in `media/`; no media path in PR body until file exists. Archive old rows: on owner request or long Done list, `archive_done` (optional `taskIds`), move stale owner docs to `docs/archive/`.

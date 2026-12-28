@@ -75,6 +75,7 @@ import {
   type TaskStatus,
   type WatchRecord,
   type WorkerRecord,
+  type WorkerRuntime,
   bindingNamesStore,
   bindingPath,
   emptyState,
@@ -98,16 +99,25 @@ import {
 } from "./state"
 import { buildKickoff, buildSteerPrompt, loadTemplate } from "./kickoff"
 import { legacySummary, parseLegacyStore } from "./legacy"
+import { startGrokSession, type GrokClientLike, type GrokTurnResult } from "./grok"
 
 export interface Caller {
   sessionID: string
   location: string
 }
 
+export interface GrokRuntimeConfig {
+  command?: string
+  commandArgs?: string[]
+  env?: Record<string, string | undefined>
+  requestTimeoutMs?: number
+}
+
 export interface ServiceConfig {
   dataDir: string
   templatesDir: string
   ghRunner?: (repo: string, args: string[], options?: { timeoutMs?: number }) => Promise<any>
+  grok?: GrokRuntimeConfig
 }
 
 type ToolResult = Record<string, any>
@@ -315,6 +325,62 @@ function workerIsActive(worker: WorkerRecord | null | undefined): boolean {
   return !!worker && (worker.status === "starting" || worker.status === "running" || worker.status === "finishing")
 }
 
+function workerRuntimeOf(worker: WorkerRecord | null | undefined): WorkerRuntime {
+  return worker?.runtime === "grok-cli" ? "grok-cli" : "opencode"
+}
+
+function isProcessAlive(pid: number | null | undefined): boolean {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err: any) {
+    return err?.code === "EPERM"
+  }
+}
+
+const GROK_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+
+function recordWorkerCompletion(task: TaskRecord, worker: WorkerRecord, doneLine: string | null, sessionError: string, now: number): void {
+  if (doneLine) task.noDoneStops = 0
+  else {
+    const reportText = String(worker.report ?? "").trim()
+    const realReport = reportText.length > 0 && !looksLikeStubReport(reportText)
+    task.noDoneStops = realReport ? 0 : (task.noDoneStops ?? 0) + 1
+  }
+  worker.completedAt = now
+  worker.expectedCancel = false
+  worker.finishingSince = undefined
+  worker.handledLine = doneLine
+  if (!doneLine) {
+    worker.status = "stopped"
+    worker.stoppedReason = sessionError ? `no done line (session error: ${sessionError})` : "no done line"
+    task.awaitingOwner = false
+    task.ownerQuestion = null
+  } else {
+    const ownerMatch = /^stopped:\s*owner:\s*(.*)$/i.exec(doneLine)
+    if (ownerMatch) {
+      const question = ownerMatch[1]?.trim() || "the worker needs an owner decision"
+      task.awaitingOwner = true
+      task.ownerQuestion = question
+      worker.status = "stopped"
+      worker.stoppedReason = doneLine
+    } else if (/^stopped(?::|\s|$)/i.test(doneLine)) {
+      worker.status = "stopped"
+      worker.stoppedReason = doneLine
+      task.awaitingOwner = false
+      task.ownerQuestion = null
+      if (/^stopped:.*\bowner stop\b/i.test(doneLine)) task.stoppedByOwner = true
+    } else {
+      worker.status = "finished"
+      worker.stoppedReason = undefined
+      task.awaitingOwner = false
+      task.ownerQuestion = null
+    }
+  }
+  worker.pending = { line: doneLine ?? "", report: worker.report, receivedAt: now, ...(worker.stoppedReason ? { reason: worker.stoppedReason } : {}) }
+}
+
 function looksLikeStubReport(text: string | null | undefined): boolean {
   const t = (text ?? "").trim()
   return !t || t.length < 500 || !t.includes("\n")
@@ -368,6 +434,7 @@ function taskWorkerSummary(task: TaskRecord): any {
     sessionID: w.sessionID,
     ownerSessionID: w.ownerSessionID,
     agent: w.agent,
+    ...(workerRuntimeOf(w) !== "opencode" ? { runtime: workerRuntimeOf(w) } : {}),
     model: w.model ?? null,
     attempt: w.attempt,
     redirects: w.redirects,
@@ -404,7 +471,12 @@ export class ProjectService {
   public readonly dataDir: string
   public readonly templatesDir: string
   private readonly ghRunner?: ServiceConfig["ghRunner"]
+  private readonly grokConfig?: GrokRuntimeConfig
   private readonly lastExecutionError = new Map<string, string>()
+  private readonly grokClients = new Map<string, GrokClientLike>()
+  private readonly grokPendingTurns = new Map<string, number>()
+  private readonly instanceId = crypto.randomBytes(6).toString("hex")
+  private disposed = false
 
   constructor(
     public readonly ctx: any,
@@ -413,6 +485,176 @@ export class ProjectService {
     this.dataDir = absPath(config?.dataDir ?? defaultDataDir())
     this.templatesDir = absPath(config?.templatesDir ?? path.join(import.meta.dir, "templates"))
     this.ghRunner = config?.ghRunner
+    this.grokConfig = config?.grok
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    const clients = [...this.grokClients.values()]
+    this.grokClients.clear()
+    this.grokPendingTurns.clear()
+    await Promise.allSettled(clients.map((c) => c.close()))
+  }
+
+  private parseWorkerRuntime(input: any): { ok: true; runtime: WorkerRuntime | null } | { ok: false; error: string } {
+    if (input === undefined || input === null || String(input).trim() === "") return { ok: true, runtime: null }
+    const raw = String(input).trim().toLowerCase()
+    if (raw === "opencode" || raw === "open-code" || raw === "open_code") return { ok: true, runtime: "opencode" }
+    if (raw === "grok-cli" || raw === "grok_cli" || raw === "grok" || raw === "grokcli") return { ok: true, runtime: "grok-cli" }
+    return { ok: false, error: `Unsupported runtime '${input}'. Use 'opencode' (default) or 'grok-cli'.` }
+  }
+
+  private resolveWorkerRuntime(state: ProjectState, task: TaskRecord, explicit?: WorkerRuntime | null): WorkerRuntime {
+    return explicit ?? task.runtime ?? state.workerRuntime ?? "opencode"
+  }
+
+  private isGrokCompatibleModel(model: { providerID: string; id: string; variant?: string } | null | undefined): boolean {
+    if (!model) return false
+    if (!/^grok[-.]?/i.test(String(model.id ?? "").trim())) return false
+    if (model.variant && !GROK_EFFORTS.has(String(model.variant).toLowerCase())) return false
+    return true
+  }
+
+  private parseGrokModel(input: any): { providerID: string; id: string; variant?: string } | null {
+    if (!input) return null
+    let parsed = this.parseModel(input)
+    if (!parsed) {
+      if (typeof input === "string" && input.trim()) {
+        const raw = input.trim()
+        const hash = raw.lastIndexOf("#")
+        const id = (hash > 0 ? raw.slice(0, hash) : raw).trim()
+        const variant = hash > 0 ? raw.slice(hash + 1).trim() : ""
+        if (id) parsed = { providerID: "grok", id, ...(variant ? { variant } : {}) }
+      } else if (typeof input === "object" && input.id) {
+        let id = String(input.id).trim()
+        let variant = input.variant ? String(input.variant).trim() : ""
+        const hash = id.lastIndexOf("#")
+        if (hash > 0) {
+          if (!variant) variant = id.slice(hash + 1).trim()
+          id = id.slice(0, hash).trim()
+        }
+        if (id) parsed = { providerID: input.providerID ? String(input.providerID).trim() : "grok", id, ...(variant ? { variant } : {}) }
+      }
+    }
+    return this.isGrokCompatibleModel(parsed) ? parsed : null
+  }
+
+  private parseModelForRuntime(input: any, runtime: WorkerRuntime): { ok: true; model: { providerID: string; id: string; variant?: string } | null } | { ok: false; error: string } {
+    if (input === undefined || input === null || input === "") return { ok: true, model: null }
+    if (runtime === "grok-cli") {
+      const model = this.parseGrokModel(input)
+      if (!model) {
+        return {
+          ok: false,
+          error: `Invalid Grok model '${typeof input === "string" ? input : JSON.stringify(input)}'. Use a Grok model id such as 'grok/grok-4.7#high' (efforts: none, minimal, low, medium, high, xhigh, max) or a provider reference such as 'xai/grok-4.7#high'.`,
+        }
+      }
+      return { ok: true, model }
+    }
+    const model = this.parseModel(input)
+    if (!model) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or a model reference object." }
+    return { ok: true, model }
+  }
+
+  private grokModelForWorker(worker: WorkerRecord): { providerID: string; id: string; variant?: string } | null {
+    return this.isGrokCompatibleModel(worker.model) ? worker.model ?? null : null
+  }
+
+  private async startGrokClient(opts: {
+    cwd: string
+    sessionID?: string | null
+    model?: { providerID: string; id: string; variant?: string } | null
+  }): Promise<GrokClientLike> {
+    if (this.disposed) throw new Error("service is disposed")
+    if (opts.sessionID) {
+      const existing = this.grokClients.get(opts.sessionID)
+      if (existing?.alive) return existing
+      if (existing) {
+        this.grokClients.delete(opts.sessionID)
+        await existing.close().catch(() => {})
+      }
+    }
+    const client = await startGrokSession({
+      cwd: opts.cwd,
+      modelID: opts.model?.id ?? null,
+      effort: opts.model?.variant ?? null,
+      resumeSessionID: opts.sessionID ?? null,
+      command: this.grokConfig?.command,
+      commandArgs: this.grokConfig?.commandArgs,
+      env: this.grokConfig?.env,
+      requestTimeoutMs: this.grokConfig?.requestTimeoutMs ?? 60_000,
+    })
+    this.grokClients.set(client.sessionID, client)
+    return client
+  }
+
+  private startGrokPrompt(slug: string, taskId: string, sessionID: string, attempt: number, prompt: string, client: GrokClientLike): void {
+    const turn = client.prompt(prompt)
+    this.grokPendingTurns.set(sessionID, attempt)
+    void turn.then(
+      (res: GrokTurnResult) => {
+        void this.finishGrokTurn(sessionID, attempt, { reply: res?.text ?? "" })
+      },
+      (err: any) => {
+        void this.finishGrokTurn(sessionID, attempt, { sessionError: String(err?.message ?? err) })
+      },
+    )
+  }
+
+  private async finishGrokTurn(sessionID: string, attempt: number, input: { reply?: string; sessionError?: string }): Promise<void> {
+    try {
+      if (this.disposed) return
+      await this.finalizeGrokTurn(sessionID, attempt, input)
+    } catch (err) {
+      console.error("[oc-local-project] Grok turn finalization error:", err)
+    } finally {
+      if (this.grokPendingTurns.get(sessionID) === attempt) this.grokPendingTurns.delete(sessionID)
+    }
+  }
+
+  private async closeGrokClient(sessionID: string, waitMs = 2_000): Promise<{ ok: boolean; error?: string }> {
+    const client = this.grokClients.get(sessionID)
+    if (!client) return { ok: true }
+    this.grokClients.delete(sessionID)
+    try {
+      await client.interrupt(waitMs)
+      return { ok: true }
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message ?? err) }
+    }
+  }
+
+  private async interruptBackendWorker(worker: WorkerRecord, waitMs = 2_000): Promise<{ ok: boolean; error?: string }> {
+    if (workerRuntimeOf(worker) === "grok-cli") return this.closeGrokClient(worker.sessionID, waitMs)
+    try {
+      await this.ctx.session.interrupt({ sessionID: worker.sessionID })
+      return { ok: true }
+    } catch (err: any) {
+      return { ok: false, error: String(err?.message ?? err) }
+    }
+  }
+
+  private async interruptSessionTarget(target: { sessionID: string; runtime?: WorkerRuntime }): Promise<{ sessionID: string; ok: boolean; error?: string }> {
+    if (target.runtime === "grok-cli") {
+      const r = await this.closeGrokClient(target.sessionID)
+      return { sessionID: target.sessionID, ...r }
+    }
+    try {
+      await this.ctx.session.interrupt({ sessionID: target.sessionID })
+      return { sessionID: target.sessionID, ok: true }
+    } catch (err: any) {
+      return { sessionID: target.sessionID, ok: false, error: String(err?.message ?? err) }
+    }
+  }
+
+  private async cleanupBackendSession(runtime: WorkerRuntime, sessionID: string): Promise<void> {
+    if (runtime === "grok-cli") {
+      await this.closeGrokClient(sessionID, 0).catch(() => {})
+      return
+    }
+    try {
+      await this.ctx.session.remove?.({ sessionID })
+    } catch {}
   }
 
   recordExecutionEvent(event: any): void {
@@ -947,6 +1189,7 @@ export class ProjectService {
     if (action === "remove_workspace") return this.removeWorkspace(caller, args ?? {})
     if (action === "write_bindings") return this.writeBindingsAction(caller, args ?? {})
     if (action === "set_worker_model") return this.setWorkerModel(caller, args ?? {})
+    if (action === "set_worker_runtime") return this.setWorkerRuntime(caller, args ?? {})
     if (action === "add_decision") {
       const ref = await this.resolveProjectRef(args?.slug, caller)
       return this.addDecision(caller, ref.slug, args ?? {})
@@ -1477,7 +1720,7 @@ export class ProjectService {
       for (const t of state.tasks) {
         if (t.status !== "In Progress") continue
         const w = t.worker
-        if (!w || !w.sessionID) continue
+        if (!w || !w.sessionID || workerRuntimeOf(w) !== "opencode") continue
         const staleFinishing = w.status === "finishing" && Date.now() - (w.finishingSince ?? 0) > 60_000
         if (w.status !== "starting" && w.status !== "running" && !staleFinishing) continue
         try {
@@ -1494,6 +1737,28 @@ export class ProjectService {
         } catch {
           // A transient session lookup failure must not finalize a still-running worker.
         }
+      }
+      for (const t of state.tasks) {
+        if (t.status !== "In Progress") continue
+        const w = t.worker
+        if (!w || !w.sessionID || workerRuntimeOf(w) !== "grok-cli") continue
+        if (w.status !== "starting" && w.status !== "running" && w.status !== "finishing") continue
+        const client = this.grokClients.get(w.sessionID)
+        if (client?.alive || this.grokPendingTurns.get(w.sessionID) === w.attempt) continue
+        if (w.runtimePid && w.runtimePid !== process.pid && isProcessAlive(w.runtimePid)) continue
+        if (client && !client.alive) {
+          this.grokClients.delete(w.sessionID)
+          await client.close().catch(() => {})
+        }
+        try {
+          const r = await this.finalizeGrokTurn(
+            w.sessionID,
+            w.attempt,
+            { sessionError: "Grok worker process was lost (plugin restarted or process exited)" },
+            { lost: true },
+          )
+          if ((r as any).handled) reconciled.push({ taskId: t.id, ...(r as any) })
+        } catch {}
       }
     }
     return reconciled
@@ -1673,7 +1938,7 @@ export class ProjectService {
   private async archiveProject(caller: Caller, args: any): Promise<ToolResult> {
     const ref = await this.resolveProjectRef(args.slug, caller)
     const slug = ref.slug
-    const toInterrupt: string[] = []
+    const toInterrupt: { sessionID: string; runtime?: WorkerRuntime }[] = []
     const interruptTasks: { sessionID: string; taskId: string }[] = []
     const clearInterruptFlags = async (projectSlug: string, targets: { sessionID: string; taskId: string }[]) => {
       if (targets.length === 0) return
@@ -1736,7 +2001,7 @@ export class ProjectService {
           if (worker.status === "running" || worker.status === "starting") {
             worker.expectedCancel = true
             if (worker.sessionID) {
-              toInterrupt.push(worker.sessionID)
+              toInterrupt.push({ sessionID: worker.sessionID, runtime: workerRuntimeOf(worker) })
               worker.interruptingUntil = Date.now() + 60_000
               interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
             }
@@ -1748,7 +2013,7 @@ export class ProjectService {
         // ordinary running/stopped worker: clear its done file when it matches what was handled, then stop
         if (worker.sessionID) {
           worker.expectedCancel = true
-          toInterrupt.push(worker.sessionID)
+          toInterrupt.push({ sessionID: worker.sessionID, runtime: workerRuntimeOf(worker) })
           worker.interruptingUntil = Date.now() + 60_000
           interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
         }
@@ -1787,13 +2052,8 @@ export class ProjectService {
       }
     })
     const interrupted: { sessionID: string; ok: boolean; error?: string }[] = []
-    for (const sid of toInterrupt) {
-      try {
-        await this.ctx.session.interrupt({ sessionID: sid })
-        interrupted.push({ sessionID: sid, ok: true })
-      } catch (err: any) {
-        interrupted.push({ sessionID: sid, ok: false, error: String(err?.message ?? err) })
-      }
+    for (const target of toInterrupt) {
+      interrupted.push(await this.interruptSessionTarget(target))
     }
     await clearInterruptFlags(slug, interruptTasks).catch(() => {})
     const stateView = await this.currentState(slug)
@@ -1894,7 +2154,7 @@ export class ProjectService {
   private async stopProject(caller: Caller, args: any): Promise<ToolResult> {
     const ref = await this.resolveProjectRef(args.slug, caller)
     const slug = ref.slug
-    const toInterrupt: string[] = []
+    const toInterrupt: { sessionID: string; runtime?: WorkerRuntime }[] = []
     const interruptTasks: { sessionID: string; taskId: string }[] = []
     const clearInterruptFlags = async (projectSlug: string, targets: { sessionID: string; taskId: string }[]) => {
       if (targets.length === 0) return
@@ -1932,7 +2192,7 @@ export class ProjectService {
           if (worker.status === "running" || worker.status === "starting") {
             worker.expectedCancel = true
             if (worker.sessionID) {
-              toInterrupt.push(worker.sessionID)
+              toInterrupt.push({ sessionID: worker.sessionID, runtime: workerRuntimeOf(worker) })
               worker.interruptingUntil = Date.now() + 60_000
               interruptTasks.push({ sessionID: worker.sessionID, taskId: task.id })
             }
@@ -1946,13 +2206,8 @@ export class ProjectService {
       return { ok: true, ownerStop: true, stoppedTasks: stopped, pausedWatches: state.watches.filter((w) => w.paused === "stop").map((w) => w.id) }
     })
     const interrupted: { sessionID: string; ok: boolean; error?: string }[] = []
-    for (const sid of toInterrupt) {
-      try {
-        await this.ctx.session.interrupt({ sessionID: sid })
-        interrupted.push({ sessionID: sid, ok: true })
-      } catch (err: any) {
-        interrupted.push({ sessionID: sid, ok: false, error: String(err?.message ?? err) })
-      }
+    for (const target of toInterrupt) {
+      interrupted.push(await this.interruptSessionTarget(target))
     }
     await clearInterruptFlags(slug, interruptTasks).catch(() => {})
     const { state } = await this.currentState(slug)
@@ -2175,6 +2430,12 @@ export class ProjectService {
         if (!samePath(repo, state.workspace) && !state.extraWorkspaces.some((p) => samePath(p, repo))) {
           return { ok: false, error: `Repository ${repo} is not part of this project. Add it with add_workspace first.` }
         }
+        let taskRuntime: WorkerRuntime | null = null
+        if (data.runtime !== undefined && data.runtime !== null && String(data.runtime).trim() !== "") {
+          const parsedRuntime = this.parseWorkerRuntime(data.runtime)
+          if (!parsedRuntime.ok) return { ok: false, error: parsedRuntime.error }
+          taskRuntime = parsedRuntime.runtime
+        }
         const id = `${state.prefix}-${state.nextId++}`
         const task: TaskRecord = {
           id,
@@ -2185,6 +2446,7 @@ export class ProjectService {
           status: "Queued",
           form: data.form === "shared" ? "shared" : "worktree",
           repo,
+          ...(taskRuntime ? { runtime: taskRuntime } : {}),
           pr: normalizePr(data.pr),
           shipPr: Boolean(data.shipPr),
           parentId: data.parentId ?? null,
@@ -2230,7 +2492,7 @@ export class ProjectService {
           patch.tag = patch.tags
         }
       }
-      const allowedPatch = ["title", "goal", "doneBar", "constraints", "form", "repo", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
+      const allowedPatch = ["title", "goal", "doneBar", "constraints", "form", "repo", "runtime", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
       const unknown = Object.keys(patch).filter((k) => !allowedPatch.includes(k) && patch[k] !== undefined)
       if (unknown.length > 0) {
         return {
@@ -2258,6 +2520,11 @@ export class ProjectService {
           task.pr = { ...(task.pr ?? {}), ...normalized }
         }
       }
+      if (patch.runtime !== undefined) {
+        const parsedRuntime = this.parseWorkerRuntime(patch.runtime)
+        if (!parsedRuntime.ok) return { ok: false, error: parsedRuntime.error }
+        task.runtime = parsedRuntime.runtime
+      }
       if (typeof patch.shipPr === "boolean") task.shipPr = patch.shipPr
       if (patch.doc !== undefined) task.doc = textField(patch.doc)
       if (Array.isArray(patch.joins)) task.joins = patch.joins.map(String)
@@ -2274,7 +2541,7 @@ export class ProjectService {
     const status = String(args.status ?? "")
     const allowed: TaskStatus[] = ["In Progress", "For Review", "Done", "Canceled"]
     if (!allowed.includes(status as TaskStatus)) return { ok: false, error: `Unsupported target status '${status}'.` }
-    const toInterrupt: string[] = []
+    const toInterrupt: { sessionID: string; runtime?: WorkerRuntime }[] = []
     const warnings: string[] = []
     const result = await this.withProject(slug, async (state, store) => {
       if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing task status." }
@@ -2305,7 +2572,7 @@ export class ProjectService {
         if (task.status === "Queued") return { ok: false, error: `Task ${task.id} is Queued and has no work to accept.` }
         if (task.worker && (task.worker.status === "running" || task.worker.status === "starting" || task.worker.status === "finishing")) {
           task.worker.expectedCancel = true
-          if (task.worker.sessionID) toInterrupt.push(task.worker.sessionID)
+          if (task.worker.sessionID) toInterrupt.push({ sessionID: task.worker.sessionID, runtime: workerRuntimeOf(task.worker) })
         }
         if (task.worker) {
           if (task.worker.status === "running" || task.worker.status === "starting" || task.worker.status === "finishing") task.worker.status = "cancelled"
@@ -2338,7 +2605,7 @@ export class ProjectService {
         if (task.worker) {
           if (task.worker.status === "running" || task.worker.status === "starting" || task.worker.status === "finishing") {
             task.worker.expectedCancel = true
-            if (task.worker.sessionID) toInterrupt.push(task.worker.sessionID)
+            if (task.worker.sessionID) toInterrupt.push({ sessionID: task.worker.sessionID, runtime: workerRuntimeOf(task.worker) })
           }
           const cur = await this.readDoneFile(task.worker.doneFile)
           if (cur) await fsp.rm(task.worker.doneFile, { force: true }).catch(() => {})
@@ -2374,10 +2641,8 @@ export class ProjectService {
       return { ok: false, error: "Unsupported status." }
     })
     if (result?.ok && toInterrupt.length > 0) {
-      for (const sid of toInterrupt) {
-        try {
-          await this.ctx.session.interrupt({ sessionID: sid })
-        } catch {}
+      for (const target of toInterrupt) {
+        await this.interruptSessionTarget(target).catch(() => {})
       }
     }
     if (warnings.length && result?.ok) result.warnings = warnings
@@ -2513,6 +2778,13 @@ export class ProjectService {
       if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before spawning a worker." }
       const task = this.taskById(state, String(args.taskId ?? opts.taskIdOverride ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId ?? opts.taskIdOverride}' was not found.` }
+      let explicitRuntime: WorkerRuntime | null = null
+      if (args.runtime !== undefined && args.runtime !== null && String(args.runtime).trim() !== "") {
+        const parsedRuntime = this.parseWorkerRuntime(args.runtime)
+        if (!parsedRuntime.ok) return { ok: false, error: parsedRuntime.error }
+        explicitRuntime = parsedRuntime.runtime
+      }
+      const runtime = this.resolveWorkerRuntime(state, task, explicitRuntime)
 
       // Validate task state before mutating the task or touching the repository.
       if (!opts.replacement) {
@@ -2555,8 +2827,16 @@ export class ProjectService {
       }
       let requestedModel: { providerID: string; id: string; variant?: string } | null = null
       if (args.model !== undefined && args.model !== null && args.model !== "") {
-        requestedModel = this.parseModel(args.model)
-        if (!requestedModel) return { ok: false, error: "model must be 'provider/model' or a model reference object." }
+        const parsedModel = this.parseModelForRuntime(args.model, runtime)
+        if (!parsedModel.ok) return { ok: false, error: parsedModel.error }
+        requestedModel = parsedModel.model
+      }
+      const projectModel = this.resolveProjectWorkerModel(state, task)
+      if (runtime === "grok-cli" && !requestedModel && projectModel && !this.isGrokCompatibleModel(projectModel)) {
+        return {
+          ok: false,
+          error: `Project worker model ${this.formatModel(projectModel)} is not a Grok model. Set a Grok model with oc_lp_project action "set_worker_model" (for example "xai/grok-4.7#high") or pass model "grok/grok-4.7#high".`,
+        }
       }
       const agent = String(args.agent || "oc-local-project-worker")
 
@@ -2668,6 +2948,7 @@ export class ProjectService {
       task.pr = nextPr
       task.form = form
       task.repo = repo
+      task.runtime = runtime
       task.checkout = checkout
       task.branch = branch
       task.sharedBranch = sharedBranch
@@ -2691,8 +2972,9 @@ export class ProjectService {
       const token = opts.token ?? (await this.allocateToken(store, task.id, prevToken))
 
       // Explicit model > tag-mapped project model > project default > worker agent model > coordinator session model.
-      let effectiveModel = requestedModel ?? this.resolveProjectWorkerModel(state, task)
-      if (!effectiveModel) {
+      // Grok CLI workers do not inherit OpenCode agent/session models; Grok's own default applies when no model is set.
+      let effectiveModel = requestedModel ?? projectModel
+      if (runtime === "opencode" && !effectiveModel) {
         try {
           const agentList: any = await this.ctx.agent?.list?.()
           const list = Array.isArray(agentList) ? agentList : agentList?.data
@@ -2703,7 +2985,7 @@ export class ProjectService {
           }
         } catch {}
       }
-      if (!effectiveModel) {
+      if (runtime === "opencode" && !effectiveModel) {
         try {
           const callerInfo = await this.ctx.session.get({ sessionID: caller.sessionID })
           if (callerInfo?.model) {
@@ -2713,19 +2995,30 @@ export class ProjectService {
         } catch {}
       }
 
-      let child: any = null
+      let sessionID = ""
+      let createdChild: any = null
       try {
-        child = await this.ctx.session.create({
-          location: { directory: repo },
-          agent,
-          title: workerName,
-          ...(effectiveModel ? { model: effectiveModel } : {}),
-        })
-        if (!child?.id) throw new Error("session.create returned no session id")
+        if (runtime === "grok-cli") {
+          const client = await this.startGrokClient({ cwd: checkout, model: effectiveModel })
+          sessionID = client.sessionID
+        } else {
+          createdChild = await this.ctx.session.create({
+            location: { directory: repo },
+            agent,
+            title: workerName,
+            ...(effectiveModel ? { model: effectiveModel } : {}),
+          })
+          if (!createdChild?.id) throw new Error("session.create returned no session id")
+          sessionID = createdChild.id
+        }
       } catch (err: any) {
         await this.restoreReport(archive)
         await this.writeProjectDocs(store, snapshot)
-        return { ok: false, code: "spawn_failed", error: `could not create worker session: ${String(err?.message ?? err)}` }
+        return {
+          ok: false,
+          code: "spawn_failed",
+          error: runtime === "grok-cli" ? `could not start Grok worker: ${String(err?.message ?? err)}` : `could not create worker session: ${String(err?.message ?? err)}`,
+        }
       }
 
       let kickoff: string
@@ -2743,9 +3036,7 @@ export class ProjectService {
           followUp: opts.followUp,
         })
       } catch (err: any) {
-        try {
-          await this.ctx.session.remove?.({ sessionID: child.id })
-        } catch {}
+        await this.cleanupBackendSession(runtime, sessionID)
         await this.restoreReport(archive)
         await this.writeProjectDocs(store, snapshot)
         return { ok: false, code: "spawn_failed", error: `could not build kickoff: ${String(err?.message ?? err)}` }
@@ -2753,9 +3044,11 @@ export class ProjectService {
 
       const worker: WorkerRecord = {
         name: workerName,
-        sessionID: child.id,
+        sessionID,
         ownerSessionID: caller.sessionID,
         agent,
+        ...(runtime !== "opencode" ? { runtime } : {}),
+        ...(runtime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
         model: effectiveModel ?? null,
         attempt: token,
         redirects: opts.replacement ? 0 : oldWorker?.redirects ?? 0,
@@ -2784,11 +3077,15 @@ export class ProjectService {
       worker.handledLine = null
       worker.pending = null
       try {
-        await this.ctx.session.prompt({ sessionID: child.id, text: kickoff, delivery: "steer" })
+        if (runtime === "grok-cli") {
+          const client = this.grokClients.get(sessionID)
+          if (!client?.alive) throw new Error("Grok worker process is not running")
+          this.startGrokPrompt(slug, task.id, sessionID, token, kickoff, client)
+        } else {
+          await this.ctx.session.prompt({ sessionID, text: kickoff, delivery: "steer" })
+        }
       } catch (err: any) {
-        try {
-          await this.ctx.session.remove?.({ sessionID: child.id })
-        } catch {}
+        await this.cleanupBackendSession(runtime, sessionID)
         if (staleDone) await writeFileEnsured(doneFile, staleDone.endsWith("\n") ? staleDone : staleDone + "\n").catch(() => {})
         await this.restoreReport(archive)
         await this.writeProjectDocs(store, snapshot)
@@ -2811,6 +3108,7 @@ export class ProjectService {
         checkout,
         branch,
         form,
+        ...(runtime !== "opencode" ? { runtime } : {}),
         attempt: token,
         workerName,
         previousStatus,
@@ -2882,8 +3180,16 @@ export class ProjectService {
       let canonical: string | null = null
       const rawModel = args.model
       if (rawModel !== undefined && rawModel !== null && rawModel !== "") {
-        const parsed = this.parseModel(rawModel)
-        if (!parsed) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or { providerID, id, variant? }." }
+        const parsed = state.workerRuntime === "grok-cli" ? this.parseGrokModel(rawModel) : this.parseModel(rawModel)
+        if (!parsed) {
+          return {
+            ok: false,
+            error:
+              state.workerRuntime === "grok-cli"
+                ? "model must be a Grok model such as 'grok/grok-4.7#high' or 'xai/grok-4.7#high' (efforts: none, minimal, low, medium, high, xhigh, max)."
+                : "model must be 'provider/model', 'provider/model#variant', or { providerID, id, variant? }.",
+          }
+        }
         canonical = this.formatModel(parsed)
       }
       if (tag) {
@@ -2905,6 +3211,26 @@ export class ProjectService {
           : canonical
             ? `Project default worker model set to ${canonical}.`
             : "Project default worker model cleared.",
+      }
+    })
+  }
+
+  private async setWorkerRuntime(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing worker runtime settings." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing worker runtime settings." }
+      const parsed = this.parseWorkerRuntime(args.runtime)
+      if (!parsed.ok) return { ok: false, error: parsed.error }
+      state.workerRuntime = parsed.runtime
+      await this.writeProjectDocs(store, state, `${dateString()} ? worker runtime setting updated.`)
+      return {
+        ok: true,
+        workerRuntime: state.workerRuntime ?? null,
+        message: parsed.runtime
+          ? `Project default worker runtime set to ${parsed.runtime}.`
+          : "Project default worker runtime cleared (opencode).",
       }
     })
   }
@@ -2938,16 +3264,27 @@ export class ProjectService {
       if (task.awaitingOwner && kind !== "answer") {
         return { ok: false, error: `Task ${task.id} is waiting on the owner; answer it instead of steering.` }
       }
-      let modelOverride: { providerID: string; id: string; variant?: string } | null = null
-      if (args.model !== undefined && args.model !== null && args.model !== "") {
-        modelOverride = this.parseModel(args.model)
-        if (!modelOverride) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or a model reference object." }
+      let explicitRuntime: WorkerRuntime | null = null
+      if (args.runtime !== undefined && args.runtime !== null && String(args.runtime).trim() !== "") {
+        const parsedRuntime = this.parseWorkerRuntime(args.runtime)
+        if (!parsedRuntime.ok) return { ok: false, error: parsedRuntime.error }
+        explicitRuntime = parsedRuntime.runtime
       }
       const worker = task.worker
       if (worker.interruptingUntil && Date.now() < worker.interruptingUntil) {
         return { ok: false, error: `Task ${task.id} is still being interrupted; wait a moment and retry.` }
       }
       const shouldReplace = forceReplace || (kind === "corrective" && worker.redirects >= 2)
+      if (explicitRuntime && !shouldReplace) {
+        return { ok: false, error: "runtime can only be changed when replacing a worker; pass replace: true or use spawn." }
+      }
+      const replacementRuntime = explicitRuntime ?? task.runtime ?? workerRuntimeOf(worker)
+      let modelOverride: { providerID: string; id: string; variant?: string } | null = null
+      if (args.model !== undefined && args.model !== null && args.model !== "") {
+        const parsedModel = this.parseModelForRuntime(args.model, shouldReplace ? replacementRuntime : workerRuntimeOf(worker))
+        if (!parsedModel.ok) return { ok: false, error: parsedModel.error }
+        modelOverride = parsedModel.model
+      }
       if (modelOverride && !shouldReplace) {
         return { ok: false, error: "model can only be changed when replacing a worker; pass replace: true or use spawn." }
       }
@@ -2979,20 +3316,35 @@ export class ProjectService {
         worker.expectedCancel = true
         worker.status = "cancelled"
         try {
-          await this.ctx.session.interrupt({ sessionID: worker.sessionID })
+          await this.interruptBackendWorker(worker)
         } catch {}
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
-        const replacementModel = modelOverride ?? this.resolveProjectWorkerModel(state, task) ?? this.parseModel(worker.model) ?? worker.model ?? null
-        let child: any = null
+        const projectModel = this.resolveProjectWorkerModel(state, task)
+        const replacementModel =
+          replacementRuntime === "grok-cli"
+            ? modelOverride ??
+              (this.isGrokCompatibleModel(projectModel) ? projectModel : null) ??
+              (workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null) ??
+              null
+            : modelOverride ??
+              projectModel ??
+              (workerRuntimeOf(worker) === "opencode" ? (this.parseModel(worker.model) ?? worker.model ?? null) : null)
+        let newSessionID = ""
         try {
-          child = await this.ctx.session.create({
-            location: { directory: task.repo },
-            agent: worker.agent,
-            title: workerName,
-            ...(replacementModel ? { model: replacementModel } : {}),
-          })
-          if (!child?.id) throw new Error("session.create returned no session id")
+          if (replacementRuntime === "grok-cli") {
+            const client = await this.startGrokClient({ cwd: checkout, model: replacementModel })
+            newSessionID = client.sessionID
+          } else {
+            const child: any = await this.ctx.session.create({
+              location: { directory: task.repo },
+              agent: worker.agent,
+              title: workerName,
+              ...(replacementModel ? { model: replacementModel } : {}),
+            })
+            if (!child?.id) throw new Error("session.create returned no session id")
+            newSessionID = child.id
+          }
         } catch (err: any) {
           await this.restoreReport(archived)
           const snap = snapshot
@@ -3011,9 +3363,11 @@ export class ProjectService {
         }
         const newWorker: WorkerRecord = {
           name: workerName,
-          sessionID: child.id,
+          sessionID: newSessionID,
           ownerSessionID: caller.sessionID,
           agent: worker.agent,
+          ...(replacementRuntime !== "opencode" ? { runtime: replacementRuntime } : {}),
+          ...(replacementRuntime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
           model: replacementModel,
           attempt: token,
           redirects: 0,
@@ -3032,6 +3386,7 @@ export class ProjectService {
           state.decisions.push({ at: now, text: `${task.id}: ${message}` })
         }
         task.worker = newWorker
+        task.runtime = replacementRuntime
         task.status = "In Progress"
         task.archiveStopped = false
         task.stoppedByOwner = false
@@ -3063,9 +3418,7 @@ export class ProjectService {
             followUp: promptMessage,
           })
         } catch (err: any) {
-          try {
-            await this.ctx.session.remove?.({ sessionID: child.id })
-          } catch {}
+          await this.cleanupBackendSession(replacementRuntime, newSessionID)
           await this.restoreReport(archived)
           const snap = snapshot
           const oldSnap = snap.tasks.find((t) => t.id === task.id)?.worker
@@ -3093,11 +3446,15 @@ export class ProjectService {
         newWorker.pending = null
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} worker replaced by ${workerName}.`)
         try {
-          await this.ctx.session.prompt({ sessionID: child.id, text: kickoff, delivery: "steer" })
+          if (replacementRuntime === "grok-cli") {
+            const client = this.grokClients.get(newSessionID)
+            if (!client?.alive) throw new Error("Grok replacement process is not running")
+            this.startGrokPrompt(slug, task.id, newSessionID, token, kickoff, client)
+          } else {
+            await this.ctx.session.prompt({ sessionID: newSessionID, text: kickoff, delivery: "steer" })
+          }
         } catch (err: any) {
-          try {
-            await this.ctx.session.remove?.({ sessionID: child.id })
-          } catch {}
+          await this.cleanupBackendSession(replacementRuntime, newSessionID)
           if (staleDone) await writeFileEnsured(doneFile, staleDone.endsWith("\n") ? staleDone : staleDone + "\n").catch(() => {})
           await this.restoreReport(archived)
           const snap = snapshot
@@ -3129,6 +3486,7 @@ export class ProjectService {
           kind,
           message,
           model: replacementModel,
+          ...(replacementRuntime !== "opencode" ? { runtime: replacementRuntime } : {}),
         }
       }
 
@@ -3146,11 +3504,35 @@ export class ProjectService {
       // Supersede the old done line before delivery so a fast new result written during/after the prompt is kept.
       const scratch = { ...worker } as WorkerRecord
       const sup = await this.supersedeDoneFile(scratch, oldHandled)
+      const workerRuntime = workerRuntimeOf(worker)
+      let grokCancelledActive = false
       try {
-        await this.ctx.session.prompt({ sessionID: worker.sessionID, text: prompt, delivery: "steer" })
+        if (workerRuntime === "grok-cli") {
+          let client = this.grokClients.get(worker.sessionID)
+          if (!client?.alive) {
+            client = await this.startGrokClient({ cwd: checkout, model: this.grokModelForWorker(worker), sessionID: worker.sessionID })
+          }
+          if (client.busy) {
+            const settled = await client.cancelTurn(30_000)
+            grokCancelledActive = true
+            if (!settled) {
+              this.grokClients.delete(worker.sessionID)
+              await client.close().catch(() => {})
+              client = await this.startGrokClient({ cwd: checkout, model: this.grokModelForWorker(worker), sessionID: worker.sessionID })
+            }
+          }
+          this.startGrokPrompt(slug, task.id, worker.sessionID, token, prompt, client)
+        } else {
+          await this.ctx.session.prompt({ sessionID: worker.sessionID, text: prompt, delivery: "steer" })
+        }
       } catch (err: any) {
         if (sup.deleted && sup.line) await writeFileEnsured(doneFile, `${sup.line}\n`).catch(() => {})
         await this.restoreReport(archived)
+        if (workerRuntime === "grok-cli" && grokCancelledActive) {
+          // The old turn was already cancelled before the new prompt failed; keep its late completion from waking a stale result.
+          worker.expectedCancel = true
+          await this.writeProjectDocs(store, state).catch(() => {})
+        }
         if (kind !== "corrective") {
           // Unreachable worker on a resume/answer: fall back to a fresh worker.
           return { fallbackReplace: true, reason: String(err?.message ?? err) }
@@ -3161,6 +3543,10 @@ export class ProjectService {
         worker.handledLine = scratch.handledLine
         worker.supersededLine = scratch.supersededLine
         worker.pending = null
+        if (workerRuntime === "grok-cli") {
+          worker.runtimePid = process.pid
+          worker.runtimeInstance = this.instanceId
+        }
         worker.attempt = token
         worker.redirects = nextRedirects
         worker.status = "running"
@@ -3201,6 +3587,7 @@ export class ProjectService {
           supersededDeleted: sup.deleted,
           supersededLine: sup.line,
           reportArchived: archived.moved,
+          ...(workerRuntime !== "opencode" ? { runtime: workerRuntime } : {}),
         }
       } catch (err: any) {
         await this.restoreReport(archived).catch(() => {})
@@ -5034,13 +5421,13 @@ export class ProjectService {
       }
     }
     const all = await loadAllStates(this.dataDir)
-    const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID))
+    const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "opencode"))
     if (!candidate) return { ok: true, handled: false }
     const slug = candidate.slug
 
     // Phase 1: claim the idle event under the state lock, then release it before reading session transcript.
     const phase1 = await this.withProject(slug, async (state, store) => {
-      const task = state.tasks.find((t) => t.worker?.sessionID === sessionID)
+      const task = state.tasks.find((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "opencode")
       if (!task || !task.worker) return { done: true as const, result: { ok: true, handled: false } }
       const worker = task.worker
       const now = Date.now()
@@ -5131,46 +5518,10 @@ export class ProjectService {
         }
       }
       worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
-      if (doneLine) task.noDoneStops = 0
-      else {
-        const reportText = String(worker.report ?? "").trim()
-        const realReport = reportText.length > 0 && !looksLikeStubReport(reportText)
-        task.noDoneStops = realReport ? 0 : (task.noDoneStops ?? 0) + 1
-      }
       if (!existingReport && worker.report) {
         await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
       }
-      worker.completedAt = now
-      worker.expectedCancel = false
-      worker.finishingSince = undefined
-      task.worker.handledLine = doneLine
-      if (!doneLine) {
-        worker.status = "stopped"
-        worker.stoppedReason = sessionError ? `no done line (session error: ${sessionError})` : "no done line"
-        task.awaitingOwner = false
-        task.ownerQuestion = null
-      } else {
-        const ownerMatch = /^stopped:\s*owner:\s*(.*)$/i.exec(doneLine)
-        if (ownerMatch) {
-          const question = ownerMatch[1]?.trim() || "the worker needs an owner decision"
-          task.awaitingOwner = true
-          task.ownerQuestion = question
-          worker.status = "stopped"
-          worker.stoppedReason = doneLine
-        } else if (/^stopped(?::|\s|$)/i.test(doneLine)) {
-          worker.status = "stopped"
-          worker.stoppedReason = doneLine
-          task.awaitingOwner = false
-          task.ownerQuestion = null
-          if (/^stopped:.*\bowner stop\b/i.test(doneLine)) task.stoppedByOwner = true
-        } else {
-          worker.status = "finished"
-          worker.stoppedReason = undefined
-          task.awaitingOwner = false
-          task.ownerQuestion = null
-        }
-      }
-      worker.pending = { line: doneLine ?? "", report: worker.report, receivedAt: now, ...(worker.stoppedReason ? { reason: worker.stoppedReason } : {}) }
+      recordWorkerCompletion(task, worker, doneLine, sessionError, now)
       // Lease the direct delivery for 30 seconds; retryPendingNotifications delivers it if this call crashes or fails.
       const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
@@ -5206,17 +5557,36 @@ export class ProjectService {
     }
     if (phase2.done) return phase2.result
 
+    return this.deliverWorkerWake(slug, phase2.taskId, sessionID, phase1.attempt, phase2.claimNextAt, phase2)
+  }
+
+  private async deliverWorkerWake(
+    slug: string,
+    taskId: string,
+    sessionID: string,
+    attempt: number,
+    claimNextAt: number,
+    phase: {
+      workerStatus: string
+      doneLine: string | null
+      awaitingOwner: boolean
+      text: string
+      description: string
+      coordinatorSessionID: string | null
+      ownerSessionID: string | null
+    },
+  ): Promise<ToolResult> {
     const sent = await this.notifyCoordinator(
-      { coordinatorSessionID: phase2.coordinatorSessionID } as ProjectState,
-      { worker: { ownerSessionID: phase2.ownerSessionID } } as TaskRecord,
-      phase2.text,
-      phase2.description,
+      { coordinatorSessionID: phase.coordinatorSessionID } as ProjectState,
+      { worker: { ownerSessionID: phase.ownerSessionID } } as TaskRecord,
+      phase.text,
+      phase.description,
     )
     await this.withProject(slug, async (state, store) => {
-      const task = state.tasks.find((t) => t.id === phase2.taskId)
+      const task = state.tasks.find((t) => t.id === taskId)
       const worker = task?.worker
-      if (!worker || worker.sessionID !== sessionID || worker.attempt !== phase1.attempt) return
-      if (!worker.notifyPending || worker.notifyPending.nextAt !== phase2.claimNextAt) return
+      if (!worker || worker.sessionID !== sessionID || worker.attempt !== attempt) return
+      if (!worker.notifyPending || worker.notifyPending.nextAt !== claimNextAt) return
       if (sent.ok) {
         worker.notifyPending = null
         worker.lastNotifyError = undefined
@@ -5226,17 +5596,94 @@ export class ProjectService {
       }
       await this.writeProjectDocs(store, state)
     }).catch(() => {})
-
     return {
       ok: true,
       handled: true,
-      taskId: phase2.taskId,
-      workerStatus: phase2.workerStatus,
-      doneLine: phase2.doneLine,
-      awaitingOwner: phase2.awaitingOwner,
+      taskId,
+      workerStatus: phase.workerStatus,
+      doneLine: phase.doneLine,
+      awaitingOwner: phase.awaitingOwner,
       notified: sent.ok,
       notifyError: sent.error,
     }
+  }
+
+  private async finalizeGrokTurn(
+    sessionID: string,
+    attempt: number,
+    input: { reply?: string; sessionError?: string },
+    options?: { lost?: boolean },
+  ): Promise<ToolResult> {
+    const all = await loadAllStates(this.dataDir)
+    const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-cli"))
+    if (!candidate) return { ok: true, handled: false }
+    const slug = candidate.slug
+    const phase = await this.withProject(slug, async (state, store) => {
+      const task = state.tasks.find((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-cli")
+      if (!task || !task.worker) return { done: true as const, result: { ok: true, handled: false } }
+      const worker = task.worker
+      const now = Date.now()
+      if (worker.attempt !== attempt) return { done: true as const, result: { ok: true, handled: false, reason: "stale attempt" } }
+      if (worker.status !== "starting" && worker.status !== "running" && worker.status !== "finishing") {
+        return { done: true as const, result: { ok: true, handled: false, reason: `worker status is ${worker.status}` } }
+      }
+      if (options?.lost) {
+        if (this.grokClients.get(sessionID)?.alive || this.grokPendingTurns.get(sessionID) === attempt) {
+          return { done: true as const, result: { ok: true, handled: false, reason: "Grok worker is running" } }
+        }
+        if (worker.runtimePid && worker.runtimePid !== process.pid && isProcessAlive(worker.runtimePid)) {
+          return { done: true as const, result: { ok: true, handled: false, reason: "Grok worker is owned by another live runtime" } }
+        }
+      }
+      if (worker.expectedCancel) {
+        worker.status = "cancelled"
+        worker.expectedCancel = false
+        worker.pending = null
+        worker.notifyPending = null
+        worker.completedAt = now
+        task.updatedAt = now
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: true, cancelled: true, taskId: task.id } }
+      }
+      if (state.archived || state.ownerStop) {
+        worker.status = "stopped"
+        worker.expectedCancel = false
+        worker.pending = null
+        worker.notifyPending = null
+        worker.stoppedReason = state.archived ? "project archived" : "owner stop"
+        task.updatedAt = now
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: true, suppressed: true, taskId: task.id } }
+      }
+      const reportFile = this.reportPath(store, task.id)
+      const existingReport = await readText(reportFile)
+      const doneLine = await this.readDoneFile(worker.doneFile)
+      const reply = String(input.reply ?? "").trim()
+      const sessionError = String(input.sessionError ?? "").trim()
+      worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
+      if (!existingReport && worker.report) {
+        await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
+      }
+      recordWorkerCompletion(task, worker, doneLine, sessionError, now)
+      const claimNextAt = now + 150_000
+      worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
+      task.updatedAt = now
+      await this.writeProjectDocs(store, state)
+      return {
+        done: false as const,
+        taskId: task.id,
+        workerStatus: worker.status,
+        doneLine: doneLine ?? null,
+        awaitingOwner: Boolean(task.awaitingOwner),
+        text: workerWakeText(state, task, worker, doneLine),
+        description: "oc-local-project worker result",
+        claimNextAt,
+        coordinatorSessionID: state.coordinatorSessionID ?? null,
+        ownerSessionID: worker.ownerSessionID ?? null,
+      }
+    })
+    if (phase.done) return phase.result
+    return this.deliverWorkerWake(slug, phase.taskId, sessionID, attempt, phase.claimNextAt, phase)
   }
 
   async retryPendingNotifications(): Promise<ToolResult> {

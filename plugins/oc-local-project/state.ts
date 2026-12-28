@@ -22,6 +22,7 @@ import {
 export type TaskStatus = "Queued" | "In Progress" | "For Review" | "Done" | "Canceled"
 export type TaskForm = "worktree" | "shared"
 export type PauseReason = "owner" | "stop" | "archive"
+export type WorkerRuntime = "opencode" | "grok-cli"
 
 export interface WorkerPending {
   line: string
@@ -35,7 +36,10 @@ export interface WorkerRecord {
   sessionID: string
   ownerSessionID: string
   agent: string
+  runtime?: WorkerRuntime
   model?: { providerID: string; id: string; variant?: string } | null
+  runtimePid?: number
+  runtimeInstance?: string
   attempt: number
   redirects: number
   status: "starting" | "running" | "finishing" | "finished" | "stopped" | "cancelled" | "replaced"
@@ -79,6 +83,7 @@ export interface TaskRecord {
   status: TaskStatus
   form: TaskForm
   repo: string
+  runtime?: WorkerRuntime | null
   checkout?: string | null
   branch?: string | null
   sharedBranch?: string | null
@@ -183,6 +188,7 @@ export interface ProjectState {
   nextWorker: number
   createdAt: string
   coordinatorSessionID?: string | null
+  workerRuntime?: WorkerRuntime | null
   workerModel?: string | null
   workerModels?: Record<string, string>
   tasks: TaskRecord[]
@@ -346,6 +352,7 @@ export function renderNotes(state: ProjectState): string {
   const taskLine = (t: TaskRecord) => {
     const parts: string[] = [`- ${t.id} ${t.title}`]
     if (t.worker) parts.push(`worker: ${t.worker.name} \`${t.worker.sessionID}\``)
+    if (t.runtime && t.runtime !== "opencode") parts.push(`runtime: ${t.runtime}`)
     parts.push(`form: ${t.form}`)
     if (t.checkout) parts.push(`checkout: \`${t.checkout}\``)
     if (t.pr?.number || t.pr?.url) {
@@ -615,6 +622,7 @@ export function projectBrief(state: ProjectState): any {
     archived: state.archived,
     ownerStop: state.ownerStop,
     coordinatorSessionID: state.coordinatorSessionID ?? null,
+    ...(state.workerRuntime && state.workerRuntime !== "opencode" ? { workerRuntime: state.workerRuntime } : {}),
     ...(state.workerModel ? { workerModel: state.workerModel } : {}),
     ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
   }
@@ -625,6 +633,7 @@ export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: bool
   if (task.goalId) out.goalId = task.goalId
   if (task.parentId) out.parentId = task.parentId
   if (task.tag) out.tag = task.tag
+  if (task.runtime && task.runtime !== "opencode") out.runtime = task.runtime
   if (task.form !== "worktree") out.form = task.form
   if (task.checkout) out.checkout = task.checkout
   if (task.pr) out.pr = task.pr
@@ -642,6 +651,7 @@ export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: bool
     const w = task.worker
     out.worker = {
       name: w.name,
+      ...(w.runtime && w.runtime !== "opencode" ? { runtime: w.runtime } : {}),
       status: w.status,
       attempt: w.attempt,
       redirects: w.redirects,
@@ -676,6 +686,7 @@ export function projectSummary(state: ProjectState): any {
     archived: state.archived,
     ownerStop: state.ownerStop,
     coordinatorSessionID: state.coordinatorSessionID ?? null,
+    workerRuntime: state.workerRuntime ?? null,
     workerModel: state.workerModel ?? null,
     workerModels: state.workerModels ?? {},
     inProgress: state.tasks.filter((t) => t.status === "In Progress").map((t) => ({ id: t.id, title: t.title, worker: t.worker?.name ?? null, status: t.worker?.status ?? null })),
