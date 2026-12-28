@@ -81,7 +81,34 @@ function inputSchema(names: string[]) {
 export default Plugin.define({
   id: "oc-local-project",
   async setup(ctx) {
-    const service = new ProjectService(ctx, { templatesDir: path.join(here, "templates") })
+    let grokTurnEvents: any = null
+    const service = new ProjectService(ctx, {
+      templatesDir: path.join(here, "templates"),
+      onGrokTurnFinished: () => {
+        try {
+          const pending = grokTurnEvents?.events?.emit?.("grok_turn_finished", {})
+          if (pending && typeof pending.catch === "function") pending.catch(() => {})
+        } catch {}
+      },
+    })
+    try {
+      const rpcModule: any = await import("@opencode/plugin/rpc")
+      const Rpc = rpcModule.Rpc ?? rpcModule.default?.Rpc
+      if (Rpc?.define && (ctx as any).rpc?.register) {
+        const contract = Rpc.define({
+          id: "oc-local-project",
+          methods: {},
+          events: {
+            grok_turn_finished: {
+              schema: { type: "object", properties: {}, additionalProperties: false },
+            },
+          },
+        })
+        grokTurnEvents = await (ctx as any).rpc.register(contract, {})
+      }
+    } catch (err) {
+      console.error("[oc-local-project] Grok usage event registration failed:", err)
+    }
     const eventController = new AbortController()
     const subscribeEvents = (ctx as any).event?.subscribe
     if (typeof subscribeEvents === "function") {
@@ -328,6 +355,9 @@ export default Plugin.define({
     return () => {
       eventController.abort()
       disposed = true
+      try {
+        void grokTurnEvents?.dispose?.()
+      } catch {}
       void service.dispose().catch(() => {})
       if (periodicHandle) {
         clearInterval(periodicHandle)

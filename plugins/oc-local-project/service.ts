@@ -118,6 +118,7 @@ export interface ServiceConfig {
   templatesDir: string
   ghRunner?: (repo: string, args: string[], options?: { timeoutMs?: number }) => Promise<any>
   grok?: GrokRuntimeConfig
+  onGrokTurnFinished?: () => void
 }
 
 type ToolResult = Record<string, any>
@@ -497,6 +498,7 @@ export class ProjectService {
   public readonly templatesDir: string
   private readonly ghRunner?: ServiceConfig["ghRunner"]
   private readonly grokConfig?: GrokRuntimeConfig
+  private readonly onGrokTurnFinished?: () => void
   private readonly lastExecutionError = new Map<string, string>()
   private readonly instanceId = crypto.randomBytes(6).toString("hex")
   private disposed = false
@@ -509,6 +511,7 @@ export class ProjectService {
     this.templatesDir = absPath(config?.templatesDir ?? path.join(import.meta.dir, "templates"))
     this.ghRunner = config?.ghRunner
     this.grokConfig = config?.grok
+    this.onGrokTurnFinished = config?.onGrokTurnFinished
   }
 
   private sharedGrok(): SharedGrokRegistry {
@@ -668,15 +671,23 @@ export class ProjectService {
   }
 
   private async finishGrokTurn(sessionID: string, attempt: number, input: { reply?: string; sessionError?: string }): Promise<void> {
+    let result: any = null
     try {
       if (this.disposed) return
-      await this.finalizeGrokTurn(sessionID, attempt, input)
+      result = await this.finalizeGrokTurn(sessionID, attempt, input)
     } catch (err) {
       console.error("[oc-local-project] Grok turn finalization error:", err)
     } finally {
       const shared = this.sharedGrok()
       const key = this.grokKey(sessionID)
       if (shared.pendingTurns.get(key)?.attempt === attempt) shared.pendingTurns.delete(key)
+    }
+    if (result?.handled && !result?.cancelled && !result?.suppressed) {
+      try {
+        this.onGrokTurnFinished?.()
+      } catch (err) {
+        console.error("[oc-local-project] Grok turn finished callback error:", err)
+      }
     }
   }
 

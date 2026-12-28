@@ -119,7 +119,7 @@ function grokConfig(fakeDir: string, logFile: string, extraEnv: Record<string, s
   }
 }
 
-async function setup(name: string, opts: { grokEnv?: Record<string, string> } = {}) {
+async function setup(name: string, opts: { grokEnv?: Record<string, string>; onGrokTurnFinished?: () => void } = {}) {
   const repo = await makeRepo(name)
   const dataDir = path.join(ROOT, `${name}-${++counter}`, "data")
   const fakeDir = path.join(ROOT, `${name}-${++counter}`, "fake-grok")
@@ -130,6 +130,7 @@ async function setup(name: string, opts: { grokEnv?: Record<string, string> } = 
     dataDir,
     templatesDir,
     grok: grokConfig(fakeDir, logFile, opts.grokEnv ?? {}),
+    ...(opts.onGrokTurnFinished ? { onGrokTurnFinished: opts.onGrokTurnFinished } : {}),
   })
   services.push(service)
   const caller: Caller = { sessionID: "ses_coord", location: repo }
@@ -230,7 +231,8 @@ async function spawnGrok(t: Awaited<ReturnType<typeof setup>>, extra: Record<str
 
 describe("grok-cli worker runtime", () => {
   test("spawns with project runtime/model mapping, completes once, and steers the same session on follow-up", async () => {
-    const t = await setup("grokbasic")
+    let turnCallbacks = 0
+    const t = await setup("grokbasic", { onGrokTurnFinished: () => turnCallbacks++ })
     const rt = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-cli" })
     expect(rt.ok).toBe(true)
     expect(rt.workerRuntime).toBe("grok-cli")
@@ -269,6 +271,7 @@ describe("grok-cli worker runtime", () => {
     const fin = await waitForWorker(t.store, t.taskId, (w) => w.status === "finished", "worker finished")
     expect(fin.worker.handledLine).toBe("none")
     await waitFor(() => t.ctx.synthetics.length === 1, "first wake")
+    await waitFor(() => turnCallbacks === 1, "first Grok turn finished callback")
     expect(t.ctx.synthetics[0].sessionID).toBe("ses_coord")
     expect(t.ctx.synthetics[0].text).toContain("finished")
     expect(t.ctx.synthetics[0].text).toContain("Report from fake Grok")
@@ -307,6 +310,7 @@ describe("grok-cli worker runtime", () => {
     await writeDone(t.repo, t.taskId, "none")
     await waitForWorker(t.store, t.taskId, (w) => w.status === "finished" && w.attempt === 2, "second finish")
     await waitFor(() => t.ctx.synthetics.length === 2, "second wake")
+    await waitFor(() => turnCallbacks === 2, "second Grok turn finished callback")
     expect(t.ctx.synthetics[1].text).toContain("finished")
     expect(await fsp.readFile(path.join(t.store, "internal", `${t.taskId}-attempt-1.md`), "utf8")).toContain("Report from fake Grok")
   })
