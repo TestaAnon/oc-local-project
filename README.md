@@ -1,6 +1,6 @@
 # oc-local-project
 
-Current plugin version: **0.3.5**.
+Current plugin version: **0.3.6**.
 
 A local, non-cloud version of the Grok Build Projects workflow for OpenCode V2 (tested on 2.6.7+). The session that starts it becomes the coordinator of a local project: it keeps a persistent store on disk, binds the workspace so later sessions pick the project up, and delegates product work to background worker subagents.
 
@@ -8,6 +8,7 @@ This release is **plugin-first**. The deterministic parts — task state, attemp
 
 ## What it provides
 
+- **Token-lean context:** `oc_lp_project attach` returns compact active-task rows and For Review task ids only; full worker reports stay in `oc_lp_task` action `get` and `oc_lp_worker` action `result`. Tool descriptions, templates, and the skill are kept concise.
 - **Coordinator and workers:** the coordinator plans, steers, verifies, and decides merges. Workers are child sessions created by the plugin with the `oc-local-project-worker` agent, which denies `question`, `subagent`, Code Mode, and the coordinator-only `oc_lp` tools.
 - **Persistent shared store:** `state.json` is the source of truth under `<opencode data>/local-projects/<slug>/`; `project.json`, `notes.md`, and `handoff.md` are generated readable views. `preferences.md` holds owner rules; `docs/`, `internal/`, and `media/` hold owner docs, evidence, and clips.
 - **Workspace binding and relocation:** `.opencode/oc-local-project.md` in the workspace and each extra workspace, plus exclude lines in each repository's `info/exclude`. A later session in a bound workspace loads the skill and attaches to the store. If a store's recorded workspace is the home directory, missing, or bound to another store, an owner-started `attach` relocates it to a fresh folder (or `newWorkspace`), rewrites paths/bindings, initializes git, and returns `relocation`.

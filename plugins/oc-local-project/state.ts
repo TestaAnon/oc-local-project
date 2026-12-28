@@ -605,6 +605,54 @@ export async function readBindingAt(dir: string): Promise<{ slug?: string; store
   return { ...bindingSlugFromContent(content), content }
 }
 
+export function projectBrief(state: ProjectState): any {
+  return {
+    slug: state.slug,
+    name: state.name,
+    prefix: state.prefix,
+    workspace: state.workspace,
+    ...(state.extraWorkspaces.length ? { extraWorkspaces: state.extraWorkspaces } : {}),
+    archived: state.archived,
+    ownerStop: state.ownerStop,
+    coordinatorSessionID: state.coordinatorSessionID ?? null,
+    ...(state.workerModel ? { workerModel: state.workerModel } : {}),
+    ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
+  }
+}
+
+export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: boolean } = {}): any {
+  const out: any = { id: task.id, title: task.title, status: task.status }
+  if (task.goalId) out.goalId = task.goalId
+  if (task.parentId) out.parentId = task.parentId
+  if (task.tag) out.tag = task.tag
+  if (task.form !== "worktree") out.form = task.form
+  if (task.checkout) out.checkout = task.checkout
+  if (task.pr) out.pr = task.pr
+  if (task.joins?.length) out.joins = task.joins
+  if (task.doc) out.doc = task.doc
+  if (task.awaitingOwner) out.awaitingOwner = true
+  if (task.ownerQuestion) out.ownerQuestion = task.ownerQuestion
+  if (task.checkoutBlocker?.length) out.checkoutBlocker = task.checkoutBlocker
+  else if (options.includeNullBlocker) out.checkoutBlocker = null
+  if (task.holdBranch) out.holdBranch = task.holdBranch
+  if (task.archiveStopped) out.archiveStopped = true
+  if (task.stoppedByOwner) out.stoppedByOwner = true
+  if (task.retargetPending) out.retargetPending = true
+  if (task.worker) {
+    const w = task.worker
+    out.worker = {
+      name: w.name,
+      status: w.status,
+      attempt: w.attempt,
+      redirects: w.redirects,
+      ...(w.model ? { model: w.model } : {}),
+      ...(w.stoppedReason ? { stoppedReason: w.stoppedReason } : {}),
+      ...(w.pending ? { pending: true } : {}),
+    }
+  }
+  return out
+}
+
 export function taskDisplay(task: TaskRecord): any {
   const worker = task.worker
   return {

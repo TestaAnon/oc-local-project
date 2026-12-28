@@ -81,6 +81,7 @@ import {
   listProjectSlugs,
   loadAllStates,
   loadState,
+  projectBrief,
   projectSummary,
   readBindingAt,
   removeBindings,
@@ -88,6 +89,7 @@ import {
   saveState,
   storePaths,
   taskBranchName,
+  taskBrief,
   taskDisplay,
   taskIsActive,
   taskStatusBlocksWorker,
@@ -1396,33 +1398,20 @@ export class ProjectService {
       let bindings: any[] = []
       if (!state.archived && !state.ownerStop) bindings = await writeAllBindings(store.dir, state)
       const openTasks = state.tasks.filter((t) => t.status !== "Done" && t.status !== "Canceled")
+      // Keep the per-turn attach payload lean: active tasks get compact rows, For Review
+      // tasks are listed by id, and full reports stay in oc_lp_task get/result.
       const taskViews: any[] = []
       for (const t of openTasks) {
+        if (t.status === "For Review") continue
         let unhandledDoneLine: string | null = null
         if (t.status === "In Progress" && t.worker && t.worker.status !== "finishing" && t.worker.status !== "cancelled") {
           const line = await this.readDoneFile(t.worker.doneFile)
           if (line && line !== (t.worker.handledLine ?? null) && !t.worker.pending) unhandledDoneLine = line
         }
-        taskViews.push({
-          id: t.id,
-          title: t.title,
-          status: t.status,
-          form: t.form,
-          repo: t.repo,
-          checkout: t.checkout ?? null,
-          worker: taskWorkerSummary(t),
-          awaitingOwner: Boolean(t.awaitingOwner),
-          ownerQuestion: t.ownerQuestion ?? null,
-          checkoutBlocker: t.checkoutBlocker ?? null,
-          holdBranch: t.holdBranch ?? null,
-          archiveStopped: Boolean(t.archiveStopped),
-          stoppedByOwner: Boolean(t.stoppedByOwner),
-          pr: t.pr ?? null,
-          parentId: t.parentId ?? null,
-          joins: t.joins ?? [],
-          retargetPending: Boolean(t.retargetPending),
-          ...(unhandledDoneLine ? { unhandledDoneLine } : {}),
-        })
+        const view = taskBrief(t, { includeNullBlocker: true })
+        if (t.repo !== state.workspace) view.repo = t.repo
+        if (unhandledDoneLine) view.unhandledDoneLine = unhandledDoneLine
+        taskViews.push(view)
       }
       const joinReady: any[] = []
       const byGoal = new Map<string, TaskRecord[]>()
@@ -1445,7 +1434,7 @@ export class ProjectService {
       return {
         ok: true,
         wake,
-        project: projectSummary(state),
+        project: projectBrief(state),
         store: toPosix(store.dir),
         archived: state.archived,
         ownerStop: state.ownerStop,
@@ -1453,6 +1442,9 @@ export class ProjectService {
         tasks: taskViews,
         forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => t.id),
         queued: state.tasks.filter((t) => t.status === "Queued").map((t) => t.id),
+        awaitingOwner: state.tasks
+          .filter((t) => t.awaitingOwner && t.ownerQuestion)
+          .map((t) => ({ id: t.id, question: t.ownerQuestion })),
         dueWatches: await this.armedWatches(state),
         pendingInitialCommits: allPendingInitialCommits(state),
         pendingInitialCommit: state.pendingInitialCommit ?? null,
@@ -1530,26 +1522,16 @@ export class ProjectService {
     return {
       ok: true,
       readOnly: true,
-      project: projectSummary(state),
+      project: projectBrief(state),
       store: toPosix(store.dir),
       archived: state.archived,
       ownerStop: state.ownerStop,
       coordinatorSessionID: state.coordinatorSessionID ?? null,
-      tasks: openTasks.map((t) => ({
-        id: t.id,
-        title: t.title,
-        status: t.status,
-        form: t.form,
-        repo: t.repo,
-        checkout: t.checkout ?? null,
-        worker: taskWorkerSummary(t),
-        awaitingOwner: Boolean(t.awaitingOwner),
-        ownerQuestion: t.ownerQuestion ?? null,
-        archiveStopped: Boolean(t.archiveStopped),
-        stoppedByOwner: Boolean(t.stoppedByOwner),
-        pr: t.pr ?? null,
-        joins: t.joins ?? [],
-      })),
+      tasks: openTasks.map((t) => {
+        const view = taskBrief(t, { includeNullBlocker: true })
+        if (t.repo !== state.workspace) view.repo = t.repo
+        return view
+      }),
       forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => t.id),
       queued: state.tasks.filter((t) => t.status === "Queued").map((t) => t.id),
       dueWatches: await this.armedWatches(state),
@@ -2140,7 +2122,12 @@ export class ProjectService {
     }
     if (action === "list") {
       const { state, store } = await this.currentState(slug)
-      return { ok: true, project: projectSummary(state), tasks: state.tasks.map(taskDisplay), store: toPosix(store.dir) }
+      return {
+        ok: true,
+        project: projectBrief(state),
+        tasks: state.tasks.map((t) => taskBrief(t, { includeNullBlocker: true })),
+        store: toPosix(store.dir),
+      }
     }
     if (action === "get") {
       const { state, store } = await this.currentState(slug)
@@ -2151,7 +2138,7 @@ export class ProjectService {
       const coordinatorNotes = await readText(coordinatorNotesFile)
       return {
         ok: true,
-        project: projectSummary(state),
+        project: projectBrief(state),
         task: taskDisplay(task),
         reportFile: reportFile ?? null,
         coordinatorNotesFile: toPosix(coordinatorNotesFile),
