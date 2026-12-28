@@ -1395,8 +1395,11 @@ export class ProjectService {
         if (!wake && state.coordinatorSessionID !== caller.sessionID) state.coordinatorSessionID = caller.sessionID
         await this.writeProjectDocs(store, state)
       }
-      let bindings: any[] = []
-      if (!state.archived && !state.ownerStop) bindings = await writeAllBindings(store.dir, state)
+      let bindingWarnings: any[] = []
+      if (!wake && !state.archived && !state.ownerStop) {
+        const bindings = await writeAllBindings(store.dir, state)
+        bindingWarnings = bindings.filter((b: any) => !b.written)
+      }
       const openTasks = state.tasks.filter((t) => t.status !== "Done" && t.status !== "Canceled")
       // Keep the per-turn attach payload lean: active tasks get compact rows, For Review
       // tasks are listed by id, and full reports stay in oc_lp_task get/result.
@@ -1431,6 +1434,8 @@ export class ProjectService {
         const hasJoin = state.tasks.some((t) => t.status !== "Canceled" && (t.joins ?? []).some((j) => ids.has(j)))
         if (!hasJoin) joinReady.push({ goalId, sliceIds: active.map((t) => t.id).sort() })
       }
+      const pendingInitialCommits = allPendingInitialCommits(state)
+      const userPreferences = await this.readUserPreferences()
       return {
         ok: true,
         wake,
@@ -1446,10 +1451,9 @@ export class ProjectService {
           .filter((t) => t.awaitingOwner && t.ownerQuestion)
           .map((t) => ({ id: t.id, question: t.ownerQuestion })),
         dueWatches: await this.armedWatches(state),
-        pendingInitialCommits: allPendingInitialCommits(state),
-        pendingInitialCommit: state.pendingInitialCommit ?? null,
-        bindings,
-        userPreferences: await this.readUserPreferences(),
+        ...(pendingInitialCommits.length ? { pendingInitialCommits } : {}),
+        ...(bindingWarnings.length ? { bindingWarnings } : {}),
+        ...(userPreferences.lines.length ? { userPreferences } : {}),
         ...(relocation ? { relocation } : {}),
         ...(checkoutRecovery.length ? { checkoutRecovery } : {}),
         joinReady,

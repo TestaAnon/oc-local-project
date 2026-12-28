@@ -5,77 +5,76 @@ import { ProjectService, type Caller } from "./service"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
-const baseProperties: Record<string, any> = {
-  action: { type: "string" },
-  slug: { type: "string", description: "Project slug or name. Omit when a binding file exists in this workspace." },
-  taskId: { type: "string" },
-  id: { type: "string" },
-  wake: { type: "boolean" },
-  title: { type: "string" },
-  description: { type: "string" },
-  text: { type: "string" },
-  message: { type: "string" },
-  goal: { type: "string" },
-  doneBar: { type: "string" },
-  constraints: { type: "string" },
-  kind: { type: "string", enum: ["corrective", "resume", "answer"] },
-  status: { type: "string" },
-  form: { type: "string", enum: ["worktree", "shared"] },
-  repo: { type: "string" },
-  path: { type: "string" },
-  workspace: { type: "string" },
-  workerName: { type: "string" },
-  agent: { type: "string" },
-  model: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] },
-  pr: { anyOf: [{ type: "number" }, { type: "string" }, { type: "object", additionalProperties: true }] },
+const property = (def: any): Record<string, any> => ({ type: "string", ...def })
+const nullable = (def: any) => ({ anyOf: [def, { type: "null" }] })
+const timeValue = { anyOf: [{ type: "string" }, { type: "number" }] }
+const properties: Record<string, any> = {
+  action: property(),
+  slug: property({ description: "Project slug or name when no binding applies." }),
+  taskId: property(),
+  id: property(),
+  wake: property({ type: "boolean" }),
+  text: property(),
+  decision: property(),
+  message: property(),
+  goal: property(),
+  doneBar: property(),
+  constraints: property(),
+  kind: property({ enum: ["corrective", "resume", "answer"] }),
+  status: property(),
+  form: property({ enum: ["worktree", "shared"] }),
+  repo: property(),
+  path: property(),
+  workspace: property(),
+  workerName: property(),
+  agent: property(),
+  model: nullable({ anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] }),
+  pr: nullable({ anyOf: [{ type: "number" }, { type: "string" }, { type: "object", additionalProperties: true }] }),
   tasks: { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
   patch: { type: "object", additionalProperties: true },
   trigger: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] },
-  label: { type: "string" },
-  name: { type: "string" },
-  prompt: { type: "string" },
-  every: { anyOf: [{ type: "string" }, { type: "number" }] },
-  cron: { type: "string" },
-  tz: { type: "string" },
-  at: { anyOf: [{ type: "string" }, { type: "number" }] },
-  interval: { anyOf: [{ type: "string" }, { type: "number" }] },
-  expires: { anyOf: [{ type: "string" }, { type: "number" }] },
-  by: { type: "string", enum: ["owner", "stop", "archive"] },
-  planFile: { type: "string" },
-  answer: { type: "string" },
-  decision: { type: "string" },
-  shipPr: { type: "boolean" },
-  start: { type: "string" },
-  startPr: { type: "number" },
-  approveInitialCommit: { type: "boolean" },
-  initGit: { type: "boolean" },
-  gitName: { type: "string" },
-  gitEmail: { type: "string" },
-  archived: { type: "boolean" },
-  replace: { type: "boolean" },
+  label: property(),
+  name: property(),
+  prompt: property(),
+  every: timeValue,
+  cron: property(),
+  tz: property(),
+  at: timeValue,
+  interval: timeValue,
+  expires: timeValue,
+  by: property({ enum: ["owner", "stop", "archive"] }),
+  planFile: property(),
+  answer: property(),
+  shipPr: property({ type: "boolean" }),
+  start: { anyOf: [{ type: "string" }, { type: "boolean" }] },
+  startPr: property({ type: "number" }),
+  approveInitialCommit: property({ type: "boolean" }),
+  initGit: property({ type: "boolean" }),
+  gitName: property(),
+  gitEmail: property(),
+  archived: property({ type: "boolean" }),
+  replace: property({ type: "boolean" }),
   joins: { type: "array", items: { type: "string" } },
-  parentId: { type: "string" },
-  goalId: { type: "string" },
-  tag: { type: "string" },
-  newWorkspace: { type: "string" },
+  parentId: property(),
+  goalId: property(),
+  tag: nullable({ type: "string" }),
+  newWorkspace: property(),
   taskIds: { type: "array", items: { type: "string" } },
-  doc: { type: "string" },
-  method: { type: "string", enum: ["merge", "squash", "rebase"] },
-  baseBranch: { type: "string" },
-  forceWorktrees: { type: "boolean" },
-  confirmBranches: { type: "boolean" },
+  doc: property(),
+  method: property({ enum: ["merge", "squash", "rebase"] }),
+  baseBranch: property(),
+  forceWorktrees: property({ type: "boolean" }),
+  confirmBranches: property({ type: "boolean" }),
   staleDirs: { type: "array", items: { type: "string" } },
   removeWorkspaces: { type: "array", items: { type: "string" } },
-  removeWorkspace: { type: "string" },
-  allowNoChecks: { type: "boolean" },
+  removeWorkspace: property(),
+  allowNoChecks: property({ type: "boolean" }),
 }
 
-function inputSchema() {
-  return {
-    type: "object",
-    properties: baseProperties,
-    additionalProperties: true,
-  }
+function inputSchema(names: string[]) {
+  const props: Record<string, any> = {}
+  for (const name of names) props[name] = properties[name]
+  return { type: "object", properties: props, additionalProperties: false }
 }
 
 export default Plugin.define({
@@ -268,7 +267,7 @@ export default Plugin.define({
         description:
           "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), add_decision (text). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "model", "tag", "text", "decision"]),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
       })
       editor.add({
@@ -276,7 +275,7 @@ export default Plugin.define({
         description:
           "Inspect and update project tasks. Actions: list, get (taskId; includes full report and coordinator notes), create (tasks), update (taskId, patch), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds"]),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
       })
       editor.add({
@@ -284,7 +283,7 @@ export default Plugin.define({
         description:
           "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, workerName?), replace (same as steer with replace=true), result/get (taskId; full report). Model order: explicit > tag mapping > project default > worker agent > coordinator. Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace"]),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
       })
       editor.add({
@@ -292,7 +291,7 @@ export default Plugin.define({
         description:
           "Manage local timers. Actions: list, add_pr (taskId, pr, repo?, interval?), add_subscription (label/name, prompt, trigger, taskId?, pr?, expires?), pause (id), resume (id), remove (id), set_report (at?, planFile?), clear_report. Timers run while OpenCode runs; missed slots fire once late; failed delivery retries about once a minute. Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "interval", "label", "name", "prompt", "trigger", "every", "cron", "tz", "at", "expires", "id", "by", "planFile"]),
         execute: wrap((caller, args) => service.watchAction(caller, args)),
       })
       editor.add({
@@ -300,7 +299,7 @@ export default Plugin.define({
         description:
           "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?) merges a non-PR worktree branch into the shared checkout. Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch"]),
         execute: wrap((caller, args) => service.prAction(caller, args)),
       })
       editor.add({
@@ -308,7 +307,7 @@ export default Plugin.define({
         description:
           "Clean finished worktrees, merged coord/hold branches, stale recovery directories, and dead extra workspaces. Args: slug?, baseBranch?, forceWorktrees?, confirmBranches?, staleDirs?, removeWorkspaces?. Active tasks are protected; the tool reports everything removed or kept and why. Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(),
+        input: inputSchema(["action", "slug", "baseBranch", "forceWorktrees", "confirmBranches", "staleDirs", "removeWorkspaces", "removeWorkspace"]),
         execute: wrap((caller, args) => service.cleanupAction(caller, args)),
       })
     })
