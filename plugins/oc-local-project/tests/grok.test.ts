@@ -628,9 +628,9 @@ describe("grok-cli worker runtime", () => {
     const plainModel = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "grok-4.7#high" })
     expect(plainModel.ok).toBe(true)
     expect(plainModel.workerModel).toBe("grok/grok-4.7#high")
-    const badModel = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "anthropic/claude-sonnet#high" })
+    const badModel = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "not-a-valid-model" })
     expect(badModel.ok).toBe(false)
-    expect(badModel.error).toContain("Grok")
+    expect(badModel.error).toContain("Invalid model")
 
     await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "opencode" })
     const opencodeModel = await t.service.projectAction(t.caller, {
@@ -666,6 +666,7 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
+      runtime: "grok-cli",
       model: "anthropic/claude-sonnet#high",
     })
     expect(badExplicit.ok).toBe(false)
@@ -686,6 +687,65 @@ describe("grok-cli worker runtime", () => {
     await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 1, "prompt start")
     await writeDone(t.repo, t.taskId, "none")
     await waitForWorker(t.store, t.taskId, (w) => w.status === "finished", "finish")
+  })
+
+  test("auto-routes resolved models to grok-cli or opencode while allowing an explicit runtime override", async () => {
+    const t = await setup("grokauthoroute")
+    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-cli" })).ok).toBe(true)
+    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "xai/grok-4.7#high" })).ok).toBe(true)
+    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", tag: "media", model: "opencode-go/muse-ember-1.1#high" })).ok).toBe(true)
+    const created = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Media task", tag: "media", goal: "g", doneBar: "d" }],
+    })
+    const mediaId = created.created[0].id
+
+    // Project default runtime is grok-cli, but the tag-mapped non-Grok model routes to opencode.
+    const mediaSpawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: mediaId })
+    expect(mediaSpawn.ok).toBe(true)
+    expect(mediaSpawn.runtime).toBeUndefined()
+    expect(mediaSpawn.worker.runtime).toBeUndefined()
+    expect(mediaSpawn.worker.model).toEqual({ providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" })
+    expect(t.ctx.created.length).toBe(1)
+    expect(t.ctx.created[0].input.model).toEqual({ providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" })
+    let state = await readState(t.store)
+    expect(state.tasks.find((x: any) => x.id === mediaId).runtime).toBe("opencode")
+
+    // Project runtime opencode still routes a Grok model through grok-cli.
+    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "opencode" })).ok).toBe(true)
+    const grokSpawn = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "spawn",
+      taskId: t.taskId,
+      model: "grok/grok-4.7#high",
+    })
+    expect(grokSpawn.ok).toBe(true)
+    expect(grokSpawn.runtime).toBe("grok-cli")
+    expect(t.ctx.created.length).toBe(1)
+    await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 1, "auto-routed Grok prompt")
+    state = await readState(t.store)
+    expect(state.tasks.find((x: any) => x.id === t.taskId).runtime).toBe("grok-cli")
+
+    // Explicit runtime still overrides auto-routing when compatible (opencode with the project Grok model).
+    const created2 = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Forced OpenCode", goal: "g", doneBar: "d" }],
+    })
+    const forcedId = created2.created[0].id
+    const forced = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "spawn",
+      taskId: forcedId,
+      runtime: "opencode",
+    })
+    expect(forced.ok).toBe(true)
+    expect(forced.runtime).toBeUndefined()
+    expect(forced.worker.runtime).toBeUndefined()
+    expect(forced.worker.model).toEqual({ providerID: "xai", id: "grok-4.7", variant: "high" })
+    expect(t.ctx.created.length).toBe(2)
+    expect(t.ctx.created[1].input.model).toEqual({ providerID: "xai", id: "grok-4.7", variant: "high" })
   })
 
   test("spawn failure rolls back when Grok session/new fails", async () => {

@@ -560,10 +560,6 @@ export class ProjectService {
     return { ok: false, error: `Unsupported runtime '${input}'. Use 'opencode' (default) or 'grok-cli'.` }
   }
 
-  private resolveWorkerRuntime(state: ProjectState, task: TaskRecord, explicit?: WorkerRuntime | null): WorkerRuntime {
-    return explicit ?? task.runtime ?? state.workerRuntime ?? "opencode"
-  }
-
   private isGrokCompatibleModel(model: { providerID: string; id: string; variant?: string } | null | undefined): boolean {
     if (!model) return false
     if (!/^grok[-.]?/i.test(String(model.id ?? "").trim())) return false
@@ -595,21 +591,41 @@ export class ProjectService {
     return this.isGrokCompatibleModel(parsed) ? parsed : null
   }
 
-  private parseModelForRuntime(input: any, runtime: WorkerRuntime): { ok: true; model: { providerID: string; id: string; variant?: string } | null } | { ok: false; error: string } {
-    if (input === undefined || input === null || input === "") return { ok: true, model: null }
-    if (runtime === "grok-cli") {
-      const model = this.parseGrokModel(input)
-      if (!model) {
-        return {
-          ok: false,
-          error: `Invalid Grok model '${typeof input === "string" ? input : JSON.stringify(input)}'. Use a Grok model id such as 'grok/grok-4.7#high' (efforts: none, minimal, low, medium, high, xhigh, max) or a provider reference such as 'xai/grok-4.7#high'.`,
-        }
+  private parseModelAny(input: any): { providerID: string; id: string; variant?: string } | null {
+    return this.parseModel(input) ?? this.parseGrokModel(input)
+  }
+
+  private invalidModelError(input: any): string {
+    return `Invalid model '${typeof input === "string" ? input : JSON.stringify(input)}'. Use 'provider/model#variant', a provider model reference object, or a Grok model id such as 'grok/grok-4.7#high' or 'xai/grok-4.7#high'.`
+  }
+
+  private invalidGrokModelError(input: any): string {
+    return `Invalid Grok model '${typeof input === "string" ? input : JSON.stringify(input)}'. Use a Grok model id such as 'grok/grok-4.7#high' (efforts: none, minimal, low, medium, high, xhigh, max) or a provider reference such as 'xai/grok-4.7#high'.`
+  }
+
+  private runtimeForModel(model: { providerID: string; id: string; variant?: string } | null | undefined): WorkerRuntime | null {
+    if (!model) return null
+    return this.isGrokCompatibleModel(model) ? "grok-cli" : "opencode"
+  }
+
+  private async resolveOpenCodeFallbackModel(agent: string, caller: Caller): Promise<{ providerID: string; id: string; variant?: string } | null> {
+    try {
+      const agentList: any = await this.ctx.agent?.list?.()
+      const list = Array.isArray(agentList) ? agentList : agentList?.data
+      const info = Array.isArray(list) ? list.find((a: any) => a && (a.id === agent || a.name === agent)) : null
+      if (info?.model) {
+        const parsed = this.parseModel(info.model)
+        if (parsed) return parsed
       }
-      return { ok: true, model }
-    }
-    const model = this.parseModel(input)
-    if (!model) return { ok: false, error: "model must be 'provider/model', 'provider/model#variant', or a model reference object." }
-    return { ok: true, model }
+    } catch {}
+    try {
+      const callerInfo = await this.ctx.session.get({ sessionID: caller.sessionID })
+      if (callerInfo?.model) {
+        const parsed = this.parseModel(callerInfo.model)
+        if (parsed) return parsed
+      }
+    } catch {}
+    return null
   }
 
   private grokModelForWorker(worker: WorkerRecord): { providerID: string; id: string; variant?: string } | null {
@@ -2853,7 +2869,6 @@ export class ProjectService {
         if (!parsedRuntime.ok) return { ok: false, error: parsedRuntime.error }
         explicitRuntime = parsedRuntime.runtime
       }
-      const runtime = this.resolveWorkerRuntime(state, task, explicitRuntime)
 
       // Validate task state before mutating the task or touching the repository.
       if (!opts.replacement) {
@@ -2896,18 +2911,53 @@ export class ProjectService {
       }
       let requestedModel: { providerID: string; id: string; variant?: string } | null = null
       if (args.model !== undefined && args.model !== null && args.model !== "") {
-        const parsedModel = this.parseModelForRuntime(args.model, runtime)
-        if (!parsedModel.ok) return { ok: false, error: parsedModel.error }
-        requestedModel = parsedModel.model
-      }
-      const projectModel = this.resolveProjectWorkerModel(state, task)
-      if (runtime === "grok-cli" && !requestedModel && projectModel && !this.isGrokCompatibleModel(projectModel)) {
-        return {
-          ok: false,
-          error: `Project worker model ${this.formatModel(projectModel)} is not a Grok model. Set a Grok model with oc_lp_project action "set_worker_model" (for example "xai/grok-4.7#high") or pass model "grok/grok-4.7#high".`,
+        requestedModel = this.parseModelAny(args.model)
+        if (!requestedModel) {
+          return { ok: false, error: explicitRuntime === "grok-cli" ? this.invalidGrokModelError(args.model) : this.invalidModelError(args.model) }
         }
       }
+      const projectModel = this.resolveProjectWorkerModel(state, task)
       const agent = String(args.agent || "oc-local-project-worker")
+      // Explicit runtime overrides auto-routing. Otherwise a resolved Grok model uses grok-cli and any other model uses opencode;
+      // tag/project model settings still win according to the normal model precedence.
+      let runtime: WorkerRuntime
+      let effectiveModel: { providerID: string; id: string; variant?: string } | null
+      const candidateModel = requestedModel ?? projectModel
+      if (explicitRuntime) {
+        runtime = explicitRuntime
+        if (runtime === "grok-cli") {
+          effectiveModel = candidateModel
+          if (requestedModel && !this.isGrokCompatibleModel(requestedModel)) {
+            return { ok: false, error: this.invalidGrokModelError(args.model) }
+          }
+          if (!requestedModel && projectModel && !this.isGrokCompatibleModel(projectModel)) {
+            return {
+              ok: false,
+              error: `Project worker model ${this.formatModel(projectModel)} is not a Grok model. Set a Grok model with oc_lp_project action "set_worker_model" (for example "xai/grok-4.7#high") or pass model "grok/grok-4.7#high".`,
+            }
+          }
+        } else {
+          effectiveModel = candidateModel ?? (await this.resolveOpenCodeFallbackModel(agent, caller))
+        }
+      } else if (candidateModel) {
+        runtime = this.runtimeForModel(candidateModel) ?? "opencode"
+        effectiveModel = candidateModel
+      } else {
+        const defaultRuntime = task.runtime ?? state.workerRuntime ?? "opencode"
+        if (defaultRuntime === "grok-cli") {
+          runtime = "grok-cli"
+          effectiveModel = null
+        } else {
+          const fallback = await this.resolveOpenCodeFallbackModel(agent, caller)
+          if (fallback && this.isGrokCompatibleModel(fallback)) {
+            runtime = "grok-cli"
+            effectiveModel = fallback
+          } else {
+            runtime = "opencode"
+            effectiveModel = fallback
+          }
+        }
+      }
 
       // Git identity and initial commit precondition. This may touch git config/exclude, so only run for a valid task.
       const idRes = await ensureGitIdentity(repo, slug, { gitName: args.gitName, gitEmail: args.gitEmail })
@@ -3039,30 +3089,6 @@ export class ProjectService {
 
       const archive = await this.archiveReport(store, task.id, oldWorker?.attempt ?? prevToken)
       const token = opts.token ?? (await this.allocateToken(store, task.id, prevToken))
-
-      // Explicit model > tag-mapped project model > project default > worker agent model > coordinator session model.
-      // Grok CLI workers do not inherit OpenCode agent/session models; Grok's own default applies when no model is set.
-      let effectiveModel = requestedModel ?? projectModel
-      if (runtime === "opencode" && !effectiveModel) {
-        try {
-          const agentList: any = await this.ctx.agent?.list?.()
-          const list = Array.isArray(agentList) ? agentList : agentList?.data
-          const info = Array.isArray(list) ? list.find((a: any) => a && (a.id === agent || a.name === agent)) : null
-          if (info?.model) {
-            const parsed = this.parseModel(info.model)
-            if (parsed) effectiveModel = parsed
-          }
-        } catch {}
-      }
-      if (runtime === "opencode" && !effectiveModel) {
-        try {
-          const callerInfo = await this.ctx.session.get({ sessionID: caller.sessionID })
-          if (callerInfo?.model) {
-            const parsed = this.parseModel(callerInfo.model)
-            if (parsed) effectiveModel = parsed
-          }
-        } catch {}
-      }
 
       let sessionID = ""
       let createdChild: any = null
@@ -3249,16 +3275,8 @@ export class ProjectService {
       let canonical: string | null = null
       const rawModel = args.model
       if (rawModel !== undefined && rawModel !== null && rawModel !== "") {
-        const parsed = state.workerRuntime === "grok-cli" ? this.parseGrokModel(rawModel) : this.parseModel(rawModel)
-        if (!parsed) {
-          return {
-            ok: false,
-            error:
-              state.workerRuntime === "grok-cli"
-                ? "model must be a Grok model such as 'grok/grok-4.7#high' or 'xai/grok-4.7#high' (efforts: none, minimal, low, medium, high, xhigh, max)."
-                : "model must be 'provider/model', 'provider/model#variant', or { providerID, id, variant? }.",
-          }
-        }
+        const parsed = this.parseModelAny(rawModel)
+        if (!parsed) return { ok: false, error: this.invalidModelError(rawModel) }
         canonical = this.formatModel(parsed)
       }
       if (tag) {
@@ -3347,12 +3365,10 @@ export class ProjectService {
       if (explicitRuntime && !shouldReplace) {
         return { ok: false, error: "runtime can only be changed when replacing a worker; pass replace: true or use spawn." }
       }
-      const replacementRuntime = explicitRuntime ?? task.runtime ?? workerRuntimeOf(worker)
       let modelOverride: { providerID: string; id: string; variant?: string } | null = null
       if (args.model !== undefined && args.model !== null && args.model !== "") {
-        const parsedModel = this.parseModelForRuntime(args.model, shouldReplace ? replacementRuntime : workerRuntimeOf(worker))
-        if (!parsedModel.ok) return { ok: false, error: parsedModel.error }
-        modelOverride = parsedModel.model
+        modelOverride = this.parseModelAny(args.model)
+        if (!modelOverride) return { ok: false, error: this.invalidModelError(args.model) }
       }
       if (modelOverride && !shouldReplace) {
         return { ok: false, error: "model can only be changed when replacing a worker; pass replace: true or use spawn." }
@@ -3390,15 +3406,39 @@ export class ProjectService {
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
         const projectModel = this.resolveProjectWorkerModel(state, task)
-        const replacementModel =
-          replacementRuntime === "grok-cli"
-            ? modelOverride ??
+        let replacementRuntime: WorkerRuntime
+        let replacementModel: { providerID: string; id: string; variant?: string } | null
+        if (explicitRuntime) {
+          replacementRuntime = explicitRuntime
+          if (replacementRuntime === "grok-cli") {
+            if (modelOverride && !this.isGrokCompatibleModel(modelOverride)) {
+              return { ok: false, error: this.invalidGrokModelError(args.model) }
+            }
+            replacementModel =
+              modelOverride ??
               (this.isGrokCompatibleModel(projectModel) ? projectModel : null) ??
               (workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null) ??
               null
-            : modelOverride ??
-              projectModel ??
-              (workerRuntimeOf(worker) === "opencode" ? (this.parseModel(worker.model) ?? worker.model ?? null) : null)
+          } else {
+            replacementModel =
+              modelOverride ?? projectModel ?? (workerRuntimeOf(worker) === "opencode" ? (this.parseModel(worker.model) ?? worker.model ?? null) : null)
+          }
+        } else if (modelOverride) {
+          replacementRuntime = this.runtimeForModel(modelOverride) ?? "opencode"
+          replacementModel = modelOverride
+        } else if (projectModel) {
+          replacementRuntime = this.runtimeForModel(projectModel) ?? "opencode"
+          replacementModel = projectModel
+        } else if (this.isGrokCompatibleModel(worker.model)) {
+          replacementRuntime = "grok-cli"
+          replacementModel = worker.model ?? null
+        } else if (workerRuntimeOf(worker) === "opencode" && worker.model) {
+          replacementRuntime = "opencode"
+          replacementModel = this.parseModel(worker.model) ?? worker.model ?? null
+        } else {
+          replacementRuntime = task.runtime ?? workerRuntimeOf(worker) ?? state.workerRuntime ?? "opencode"
+          replacementModel = null
+        }
         let newSessionID = ""
         try {
           if (replacementRuntime === "grok-cli") {
