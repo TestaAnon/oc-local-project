@@ -186,7 +186,7 @@ describe("core plugin flow", () => {
     expect(await fsp.readFile(reportFile, "utf8")).toContain("All done")
     expect((await t.service.onIdle(spawn.worker.sessionID)).handled).toBe(false)
 
-    const get1 = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "BET-1" })
+    const get1 = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "BET-1", full: true })
     expect(get1.task.worker.pending.line).toBe("none")
     expect(get1.task.worker.pending.report).toContain("All done")
 

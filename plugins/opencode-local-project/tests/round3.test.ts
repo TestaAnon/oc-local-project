@@ -226,7 +226,7 @@ describe("round 3 audit fixes and features", () => {
     t.ctx.failCreate = true
     const failed = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: "SPA-1", goal: "CHANGED GOAL", doneBar: "CHANGED BAR" })
     expect(failed.ok).toBe(false)
-    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "SPA-1" })
+    const get = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId: "SPA-1", full: true })
     expect(get.task.goal).toBe("Do task one")
     expect(get.task.doneBar).toBe("Task one done")
     expect(get.task.status).toBe("Queued")
@@ -648,6 +648,8 @@ describe("round 3 audit fixes and features", () => {
     const merged = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId, baseBranch: "main" })
     expect(merged.ok).toBe(true)
     expect(merged.baseBranch).toBe("main")
+    expect(merged.summary).toContain("1 file changed")
+    expect(merged.output).toBeUndefined()
     expect(merged.switchedBack).toBe(true)
     expect((await cmd(t.repo, ["branch", "--show-current"])).trim()).toBe("other")
     expect((await cmd(t.repo, ["show", "main:task.txt"])).trim()).toBe("work")
@@ -1314,9 +1316,170 @@ describe("round 3 audit fixes and features", () => {
     })
     expect(note.ok).toBe(true)
     expect(note.notesFile).toContain(`${taskId}-coordinator.md`)
-    const got = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    const got = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId, full: true })
     expect(got.coordinatorNotes).toContain("Reviewer verified the logs")
     const st = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(st.decisions.some((d: any) => d.text === "project alias decision")).toBe(true)
+  })
+
+  test("background work idle auto-resumes the worker once instead of finalizing", async () => {
+    const t = await setup("bgresume")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const sf = path.join(t.store, "state.json")
+    const ageWorker = async () => {
+      const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+      s.tasks[0].worker.runningSince = Date.now() - 20_000
+      await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    }
+    await ageWorker()
+    const before = t.ctx.prompts.length
+    const first = await t.service.onIdle(sid, [{ kind: "shell", sessionID: sid, shellID: "sh_1", command: "long job" }])
+    expect(first.handled).toBe(false)
+    expect((first as any).autoResumed).toBe(true)
+    expect(t.ctx.prompts.length).toBe(before + 1)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Background processes from your session are still running")
+    expect(t.ctx.synthetics.length).toBe(0)
+    let state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.status).toBe("running")
+    expect(state.tasks[0].worker.backgroundResumes).toBe(1)
+
+    await ageWorker()
+    const second = await t.service.onIdle(sid, [{ kind: "shell", sessionID: sid, shellID: "sh_1", command: "long job" }])
+    expect(second.handled).toBe(false)
+    expect((second as any).autoResumed).toBeUndefined()
+    expect(t.ctx.prompts.length).toBe(before + 1)
+    expect(t.ctx.synthetics.length).toBe(0)
+  })
+
+  test("a transient session error auto-resumes once, then stops on a repeated failure", async () => {
+    const t = await setup("transientresume")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const sf = path.join(t.store, "state.json")
+    const ageWorker = async () => {
+      const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+      s.tasks[0].worker.runningSince = Date.now() - 20_000
+      await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    }
+    await ageWorker()
+    t.ctx.contexts.set(sid, [{ type: "idle", error: { type: "aborted", message: "Step interrupted" } }])
+    const before = t.ctx.prompts.length
+    const first = await t.service.onIdle(sid)
+    expect(first.handled).toBe(false)
+    expect((first as any).autoResumed).toBe(true)
+    expect(t.ctx.prompts.length).toBe(before + 1)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Step interrupted")
+    expect(t.ctx.synthetics.length).toBe(0)
+    let state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.status).toBe("running")
+    expect(state.tasks[0].worker.transientResumes).toBe(1)
+
+    await ageWorker()
+    const second = await t.service.onIdle(sid)
+    expect(second.handled).toBe(true)
+    expect(second.workerStatus).toBe("stopped")
+    expect(t.ctx.synthetics.length).toBe(1)
+    expect(t.ctx.synthetics[0].text).toContain("Step interrupted")
+    state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.status).toBe("stopped")
+  })
+
+  test("worker pause interrupts the worker but keeps the task resumable", async () => {
+    const t = await setup("pauseworker")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const paused = await t.service.workerAction(t.caller, { slug: t.slug, action: "stop", taskId })
+    expect(paused.ok).toBe(true)
+    expect(paused.paused).toBe(true)
+    expect(paused.worker.status).toBe("paused")
+    expect(paused.task.status).toBe("In Progress")
+    expect(t.ctx.interrupts).toContain(sid)
+    const idle = await t.service.onIdle(sid)
+    expect(idle.handled).toBe(false)
+    const got = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    expect(got.task.worker.status).toBe("paused")
+    const resumed = await t.service.workerAction(t.caller, { slug: t.slug, action: "steer", taskId, kind: "resume", message: "Resume now." })
+    expect(resumed.ok).toBe(true)
+    expect(resumed.worker.status).toBe("running")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Resume now.")
+  })
+
+  test("task get returns a digest by default and full:true returns goals and notes", async () => {
+    const t = await setup("digestget", {
+      tasks: [{ title: "Long task", goal: `${"G".repeat(900)} GOALTAIL`, doneBar: "D", constraints: "C" }],
+    })
+    const taskId = `${t.prefix}-1`
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "add_note", taskId, text: "note body" })
+    const longNote = await t.service.taskAction(t.caller, { slug: t.slug, action: "add_note", taskId, text: "N".repeat(900) })
+    expect(longNote.warning).toContain("800")
+    const digest = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    expect(digest.task.goal).toBeUndefined()
+    expect(digest.task.doneBar).toBeUndefined()
+    expect(digest.task.reportPath).toBe(`internal/${taskId}.md`)
+    expect(digest.task.nextAction).toContain("Spawn")
+    expect(digest.task.worker).toBeNull()
+    expect(digest.coordinatorNotes).toBeUndefined()
+    const full = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId, full: true })
+    expect(full.task.goal).toContain("GOALTAIL")
+    expect(full.coordinatorNotes).toContain("note body")
+  })
+
+  test("completion recovers a stray root hash file as the done line and removes it", async () => {
+    const t = await setup("straydone")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sha = (await cmd(t.repo, ["rev-parse", "HEAD"])).trim()
+    const stray = path.join(spawn.checkout, sha.slice(0, 7))
+    await fsp.writeFile(stray, "", "utf8")
+    const sf = path.join(t.store, "state.json")
+    const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+    s.tasks[0].worker.runningSince = Date.now() - 20_000
+    await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    t.ctx.contexts.set(spawn.worker.sessionID, [{ type: "assistant", content: [{ type: "text", text: "done" }] }])
+    const res = await t.service.onIdle(spawn.worker.sessionID)
+    expect(res.handled).toBe(true)
+    expect(res.workerStatus).toBe("finished")
+    expect(res.doneLine).toBe(sha)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].worker.status).toBe("finished")
+    expect(state.tasks[0].worker.handledLine).toBe(sha)
+    expect(await fsp.stat(stray).then(() => true).catch(() => false)).toBe(false)
+  })
+
+  test("completion wake reports a merge-check conflict against the base branch", async () => {
+    const t = await setup("mergecheck", { files: { "README.md": "base\n" } })
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    await fsp.writeFile(path.join(spawn.checkout, "README.md"), "branch\n", "utf8")
+    await cmd(spawn.checkout, ["add", "README.md"])
+    await cmd(spawn.checkout, ["commit", "-m", `${taskId}: branch change`])
+    const sha = (await cmd(spawn.checkout, ["rev-parse", "HEAD"])).trim()
+    await fsp.writeFile(path.join(t.repo, "README.md"), "main\n", "utf8")
+    await cmd(t.repo, ["add", "README.md"])
+    await cmd(t.repo, ["commit", "-m", "main change"])
+    const res = await finish(t.service, t.ctx, t.slug, taskId, sha, "done")
+    expect(res.handled).toBe(true)
+    expect(t.ctx.synthetics[t.ctx.synthetics.length - 1].text).toContain("Merge check: CONFLICT against main")
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].mergeCheck.conflict).toBe(true)
+    expect(state.tasks[0].mergeCheck.behind).toBe(1)
+  })
+
+  test("moving a task to For Review flags untracked checkout files", async () => {
+    const t = await setup("untrackedreview")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    await fsp.writeFile(path.join(spawn.checkout, "scratch.txt"), "leftover\n", "utf8")
+    await finish(t.service, t.ctx, t.slug, taskId, "none", "done")
+    const review = await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId, status: "For Review" })
+    expect(review.ok).toBe(true)
+    expect(review.warning).toContain("scratch.txt")
+    expect(review.task.untrackedFiles).toContain("scratch.txt")
+    const digest = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    expect(digest.task.nextAction).toContain("untracked")
   })
 })

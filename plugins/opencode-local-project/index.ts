@@ -72,6 +72,8 @@ const properties: Record<string, any> = {
   removeWorkspaces: arr(),
   removeWorkspace: str(),
   allowNoChecks: bool(),
+  full: bool(),
+  verbose: bool(),
 }
 
 function inputSchema(names: string[]) {
@@ -276,17 +278,17 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update project tasks. Actions: list, get (taskId; includes full report and coordinator notes), create (tasks), update (taskId, patch; runtime may be opencode|grok-cli), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
+          "Inspect and update project tasks. Actions: list, get (taskId, full?: digest by default with report preview/next action; full:true adds goal, doneBar, constraints, full report and coordinator notes), create (tasks), update (taskId, patch; runtime may be opencode|grok-cli), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds"]),
+        input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds", "full"]),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
       })
       editor.add({
         name: "oc_lp_worker",
         description:
-          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, runtime?: opencode|grok-cli, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, runtime?, workerName?), replace (same as steer with replace=true), result/get (taskId; full report). OpenCode is the default runtime; grok-cli uses the Grok Build CLI subscription via ACP and accepts grok/grok-4.7#high or xai/grok-4.7#high models. Model order: explicit > tag mapping > project default > worker agent > coordinator (OpenCode only). Details: oc-local-project skill.",
+          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, runtime?: opencode|grok-cli, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, runtime?, workerName?), replace (same as steer with replace=true), pause (alias stop; taskId; interrupts active worker, keeps task In Progress, resume with steer kind resume), result/get (taskId, full?: true for goal/report). OpenCode is the default runtime; grok-cli uses the Grok Build CLI subscription via ACP and accepts grok/grok-4.7#high or xai/grok-4.7#high models. Model order: explicit > tag mapping > project default > worker agent > coordinator (OpenCode only). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "runtime", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace"]),
+        input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "runtime", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace", "full"]),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
       })
       editor.add({
@@ -300,9 +302,9 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_pr",
         description:
-          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?) merges a non-PR worktree branch into the shared checkout. Details: oc-local-project skill.",
+          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?, verbose?) merges a non-PR worktree branch into the shared checkout and returns a short diff summary (verbose adds full merge output). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch"]),
+        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch", "verbose"]),
         execute: wrap((caller, args) => service.prAction(caller, args)),
       })
       editor.add({

@@ -42,7 +42,7 @@ export interface WorkerRecord {
   runtimeInstance?: string
   attempt: number
   redirects: number
-  status: "starting" | "running" | "finishing" | "finished" | "stopped" | "cancelled" | "replaced"
+  status: "starting" | "running" | "finishing" | "paused" | "finished" | "stopped" | "cancelled" | "replaced"
   doneFile: string
   handledLine: string | null
   supersededLine: string | null
@@ -55,6 +55,8 @@ export interface WorkerRecord {
   runningSince?: number
   finishingSince?: number
   completedAt?: number
+  transientResumes?: number
+  backgroundResumes?: number
   lastNotifyError?: string
   notifyPending?: { attempts: number; nextAt: number; lastError?: string } | null
 }
@@ -100,6 +102,8 @@ export interface TaskRecord {
   ownerQuestion?: string | null
   archiveStopped?: boolean
   stoppedByOwner?: boolean
+  untrackedFiles?: string[]
+  mergeCheck?: { baseBranch: string; behind: number; conflict: boolean; conflictFiles?: string[] }
   conflictHead?: string | null
   conflictRedirects?: number
   issueHead?: string | null
@@ -643,6 +647,8 @@ export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: bool
   if (task.holdBranch) out.holdBranch = task.holdBranch
   if (task.archiveStopped) out.archiveStopped = true
   if (task.stoppedByOwner) out.stoppedByOwner = true
+  if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
+  if (task.mergeCheck) out.mergeCheck = task.mergeCheck
   if (task.retargetPending) out.retargetPending = true
   if (task.worker) {
     const w = task.worker
@@ -711,6 +717,8 @@ export function taskDisplay(task: TaskRecord): any {
   if (task.holdBranch !== undefined) out.holdBranch = task.holdBranch
   if (task.archiveStopped) out.archiveStopped = true
   if (task.stoppedByOwner) out.stoppedByOwner = true
+  if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
+  if (task.mergeCheck) out.mergeCheck = task.mergeCheck
   if (task.retargetPending) out.retargetPending = true
   if (task.retargetBaseRef) out.retargetBaseRef = task.retargetBaseRef
   if (task.remainingBranches?.length) out.remainingBranches = task.remainingBranches

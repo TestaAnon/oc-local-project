@@ -340,6 +340,101 @@ function isProcessAlive(pid: number | null | undefined): boolean {
   }
 }
 
+function isTransientSessionError(text: string): boolean {
+  const value = String(text ?? "").trim()
+  if (!value) return false
+  if (/model unavailable|no route|unauthorized|forbidden|invalid.?request|quota|rate.?limit|upstream boom/i.test(value)) return false
+  return /step interrupted|aborted|econnreset|connection (?:reset|closed)|fetch failed|timed out|temporarily unavailable|overloaded|try again/i.test(value)
+}
+
+interface AutoResumePlan {
+  taskId: string
+  token: number
+  runtime: WorkerRuntime
+  checkout: string
+  prompt: string
+  reason: "background" | "transient"
+  model: { providerID: string; id: string; variant?: string } | null
+}
+
+function truncateTail(text: string, max: number): string {
+  const value = String(text ?? "").trim()
+  if (value.length <= max) return value
+  return `...${value.slice(-(max - 3))}`
+}
+
+function isCommitHashLine(line: string | null | undefined): boolean {
+  return Boolean(line && /^[0-9a-f]{7,40}$/i.test(line.trim()))
+}
+
+function mergeCheckText(check: NonNullable<TaskRecord["mergeCheck"]>): string {
+  if (check.conflict) {
+    const files = check.conflictFiles?.length ? ` (${check.conflictFiles.slice(0, 8).join(", ")})` : ""
+    return `Merge check: CONFLICT against ${check.baseBranch}${files}${check.behind ? `; base is ${check.behind} commit(s) ahead` : ""}. Steer the worker to merge ${check.baseBranch} and resolve before For Review.`
+  }
+  if (check.behind > 0) return `Merge check: clean, but ${check.baseBranch} is ${check.behind} commit(s) ahead; steer the worker to merge ${check.baseBranch} before For Review.`
+  return `Merge check: clean against ${check.baseBranch}.`
+}
+
+function nextActionHint(task: TaskRecord): string {
+  const w = task.worker
+  if (task.awaitingOwner) return "Answer the owner question (oc_lp_task answer or steer kind answer)."
+  if (task.status === "Done") return "Archive or clean up when ready."
+  if (task.status === "Canceled") return "Nothing to do."
+  if (task.status === "For Review") {
+    if (task.untrackedFiles?.length) return "Commit or remove untracked files before merge."
+    return "Verify checks and merge or set Done."
+  }
+  if (task.status === "Queued") return "Spawn a worker with oc_lp_worker spawn."
+  if (w?.status === "paused") return "Resume with oc_lp_worker steer kind resume or replace."
+  if (w?.pending) return "Verify the result and move For Review or steer."
+  if (w?.status === "stopped") return "Steer to fix the stop or replace the worker."
+  if (w && (w.status === "running" || w.status === "starting" || w.status === "finishing")) return "Wait for the worker wake or steer/pause it."
+  return "Continue the task."
+}
+
+function taskDigest(task: TaskRecord, reportText: string | null): any {
+  const w = task.worker
+  const out: any = { id: task.id, title: task.title, status: task.status }
+  if (task.form !== "worktree") out.form = task.form
+  if (task.tag) out.tag = task.tag
+  if (task.runtime && task.runtime !== "opencode") out.runtime = task.runtime
+  if (task.branch) out.branch = task.branch
+  if (task.checkout) out.checkout = task.checkout
+  if (task.pr) out.pr = task.pr
+  if (task.checkoutBlocker?.length) out.checkoutBlocker = task.checkoutBlocker
+  out.holdBranch = task.holdBranch ?? null
+  if (task.awaitingOwner) out.awaitingOwner = true
+  if (task.ownerQuestion) out.ownerQuestion = task.ownerQuestion
+  if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
+  if (task.mergeCheck) out.mergeCheck = task.mergeCheck
+  if (w) {
+    out.worker = {
+      name: w.name,
+      sessionID: w.sessionID,
+      ...(w.ownerSessionID ? { ownerSessionID: w.ownerSessionID } : {}),
+      ...(w.runtime && w.runtime !== "opencode" ? { runtime: w.runtime } : {}),
+      ...(w.model ? { model: w.model } : {}),
+      attempt: w.attempt,
+      redirects: w.redirects,
+      status: w.status,
+      doneFile: w.doneFile,
+      handledLine: w.handledLine ?? null,
+      ...(w.supersededLine ? { supersededLine: w.supersededLine } : {}),
+      ...(w.stoppedReason ? { stoppedReason: w.stoppedReason } : {}),
+      pending: w.pending ? { line: w.pending.line, ...(w.pending.reason ? { reason: w.pending.reason } : {}) } : null,
+    }
+  } else {
+    out.worker = null
+  }
+  out.doneLine = w?.pending?.line || w?.handledLine || null
+  const report = reportText ?? w?.pending?.report ?? w?.report ?? ""
+  if (report) out.reportPreview = truncateTail(report, 500)
+  out.reportPath = `internal/${task.id}.md`
+  out.nextAction = nextActionHint(task)
+  return out
+}
+
 const GROK_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
 
 function recordWorkerCompletion(task: TaskRecord, worker: WorkerRecord, doneLine: string | null, sessionError: string, now: number): void {
@@ -394,6 +489,7 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
     return (
       `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
+      (task.mergeCheck ? `${mergeCheckText(task.mergeCheck)}\n` : "") +
       `Report (first 500 chars; full: ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
       `Call ${wake} and follow the skill. Verify checks before For Review; if short, steer with the details.`
     )
@@ -463,6 +559,7 @@ interface SharedGrokClientEntry {
 interface SharedGrokTurnEntry {
   attempt: number
   owner: string
+  turnId?: string
 }
 
 interface SharedGrokRegistry {
@@ -660,18 +757,19 @@ export class ProjectService {
     const key = this.grokKey(sessionID)
     const entry = shared.clients.get(key)
     if (entry) entry.owner = this.instanceId
-    shared.pendingTurns.set(key, { attempt, owner: this.instanceId })
+    const turnId = crypto.randomUUID()
+    shared.pendingTurns.set(key, { attempt, owner: this.instanceId, turnId })
     void turn.then(
       (res: GrokTurnResult) => {
-        void this.finishGrokTurn(sessionID, attempt, { reply: res?.text ?? "" })
+        void this.finishGrokTurn(sessionID, attempt, { reply: res?.text ?? "" }, turnId)
       },
       (err: any) => {
-        void this.finishGrokTurn(sessionID, attempt, { sessionError: String(err?.message ?? err) })
+        void this.finishGrokTurn(sessionID, attempt, { sessionError: String(err?.message ?? err) }, turnId)
       },
     )
   }
 
-  private async finishGrokTurn(sessionID: string, attempt: number, input: { reply?: string; sessionError?: string }): Promise<void> {
+  private async finishGrokTurn(sessionID: string, attempt: number, input: { reply?: string; sessionError?: string }, turnId?: string): Promise<void> {
     try {
       if (this.disposed) return
       await this.finalizeGrokTurn(sessionID, attempt, input)
@@ -680,7 +778,8 @@ export class ProjectService {
     } finally {
       const shared = this.sharedGrok()
       const key = this.grokKey(sessionID)
-      if (shared.pendingTurns.get(key)?.attempt === attempt) shared.pendingTurns.delete(key)
+      const pending = shared.pendingTurns.get(key)
+      if (pending && pending.attempt === attempt && (!turnId || !pending.turnId || pending.turnId === turnId)) shared.pendingTurns.delete(key)
     }
   }
 
@@ -692,6 +791,79 @@ export class ProjectService {
       return { ok: true }
     } catch (err: any) {
       return { ok: false, error: String(err?.message ?? err) }
+    }
+  }
+
+  private planAutoResume(
+    task: TaskRecord,
+    worker: WorkerRecord,
+    state: ProjectState,
+    reason: "background" | "transient",
+    detail = "",
+  ): AutoResumePlan {
+    const now = Date.now()
+    if (reason === "background") worker.backgroundResumes = (worker.backgroundResumes ?? 0) + 1
+    else worker.transientResumes = (worker.transientResumes ?? 0) + 1
+    worker.status = "running"
+    worker.finishingSince = undefined
+    worker.runningSince = now
+    worker.completedAt = undefined
+    worker.stoppedReason = undefined
+    worker.expectedCancel = false
+    worker.pending = null
+    const checkout = task.checkout || task.repo
+    const doneFile = worker.doneFile || this.doneFilePath(state.workspace, task.id)
+    const message =
+      reason === "background"
+        ? "Background processes from your session are still running. Wait for them in the foreground (poll or wait), then run the done-bar checks and continue the task. Do not end your turn while they run."
+        : `Your previous turn ended before the done file was written because of a transient session error (${detail || "interrupted"}). Continue the same task now: finish the remaining work, run the done-bar checks, and write the done file.`
+    const prompt = buildSteerPrompt({ task, workerName: worker.name, token: worker.attempt, checkout, doneFile, message })
+    task.updatedAt = now
+    return {
+      taskId: task.id,
+      token: worker.attempt,
+      runtime: workerRuntimeOf(worker),
+      checkout,
+      prompt,
+      reason,
+      model: workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null,
+    }
+  }
+
+  private async failAutoResume(slug: string, taskId: string, sessionID: string, attempt: number, error: string): Promise<void> {
+    const changed = await this.withProject(slug, async (state, store) => {
+      const task = this.taskById(state, taskId)
+      const worker = task?.worker
+      if (!task || !worker || worker.sessionID !== sessionID || worker.attempt !== attempt) return false
+      if (worker.status !== "running" && worker.status !== "finishing" && worker.status !== "starting") return false
+      const now = Date.now()
+      const reason = `auto-resume failed: ${error}`
+      if (!worker.report) worker.report = `Session error: ${reason}`
+      recordWorkerCompletion(task, worker, null, reason, now)
+      worker.notifyPending = { attempts: 0, nextAt: now }
+      task.updatedAt = now
+      await this.writeProjectDocs(store, state)
+      return true
+    })
+    if (changed) await this.retryPendingNotifications().catch(() => {})
+  }
+
+  private async executeAutoResume(slug: string, sessionID: string, plan: AutoResumePlan): Promise<ToolResult> {
+    try {
+      this.lastExecutionError.delete(sessionID)
+      if (plan.runtime === "grok-cli") {
+        let client = this.getGrokClient(sessionID)
+        if (!client?.alive) client = await this.startGrokClient({ cwd: plan.checkout, model: plan.model, sessionID })
+        if (client.busy) await client.cancelTurn(15_000)
+        this.startGrokPrompt(slug, plan.taskId, sessionID, plan.token, plan.prompt, client)
+      } else {
+        await this.ctx.session.prompt({ sessionID, text: plan.prompt, delivery: "steer" })
+      }
+      return { ok: true, handled: false, autoResumed: true, taskId: plan.taskId, reason: plan.reason }
+    } catch (err: any) {
+      const error = String(err?.message ?? err)
+      await this.failAutoResume(slug, plan.taskId, sessionID, plan.token, error).catch(() => {})
+      return { ok: false, handled: true, autoResumed: false, taskId: plan.taskId, error: `auto-resume failed: ${error}` }
     }
   }
 
@@ -1055,6 +1227,85 @@ export class ProjectService {
   private async readDoneFile(file: string): Promise<string | null> {
     const text = await readText(file)
     return firstLine(text)
+  }
+
+  private async tidyDoneFileArtifacts(task: TaskRecord, worker: WorkerRecord, doneLine: string | null): Promise<string | null> {
+    if (task.form !== "worktree") return doneLine
+    const checkout = task.checkout || task.repo
+    if (!checkout || !(await isGitCheckout(checkout))) return doneLine
+    const others = await git(checkout, ["ls-files", "--others", "--exclude-standard"], { timeoutMs: 15_000 })
+    if (!others.ok) return doneLine
+    const untracked = new Set(others.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean))
+    let entries: string[] = []
+    try {
+      entries = (await fsp.readdir(checkout, { withFileTypes: true })).filter((e) => e.isFile()).map((e) => e.name)
+    } catch {}
+    const topUntracked = entries.filter((name) => untracked.has(name) && !name.startsWith("."))
+    if (!doneLine) {
+      for (const name of topUntracked) {
+        const file = path.join(checkout, name)
+        let content = ""
+        try {
+          const st = await fsp.stat(file)
+          if (st.size <= 128) content = (await fsp.readFile(file, "utf8")).trim()
+        } catch {}
+        for (const cand of [content, name].filter((c) => /^[0-9a-f]{7,40}$/i.test(c))) {
+          const r = await git(checkout, ["rev-parse", "--verify", `${cand}^{commit}`], { timeoutMs: 15_000 })
+          if (!r.ok) continue
+          const resolved = r.stdout.trim() || cand.toLowerCase()
+          await fsp.rm(file, { force: true }).catch(() => {})
+          if (worker.doneFile) await writeFileEnsured(worker.doneFile, `${resolved}\n`).catch(() => {})
+          return resolved
+        }
+      }
+      return null
+    }
+    if (isCommitHashLine(doneLine)) {
+      const line = doneLine.trim().toLowerCase()
+      for (const name of topUntracked) {
+        if (!/^[0-9a-f]{7,40}$/i.test(name)) continue
+        const n = name.toLowerCase()
+        if (n === line || n.startsWith(line) || line.startsWith(n)) {
+          await fsp.rm(path.join(checkout, name), { force: true }).catch(() => {})
+        }
+      }
+    }
+    return doneLine
+  }
+
+  private async untrackedFilesInCheckout(task: TaskRecord): Promise<string[]> {
+    const dir = task.checkout || task.repo
+    if (!dir || !(await isGitCheckout(dir))) return []
+    const r = await git(dir, ["ls-files", "--others", "--exclude-standard"], { timeoutMs: 15_000 })
+    if (!r.ok) return []
+    return r.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 50)
+  }
+
+  private async completionMergeCheck(task: TaskRecord): Promise<TaskRecord["mergeCheck"] | undefined> {
+    if (task.form !== "worktree") return undefined
+    const repo = task.repo
+    const branch = task.branch || taskBranchName(task.id)
+    const baseBranch = task.sharedBranch || (await currentBranch(repo))
+    if (!baseBranch || baseBranch === branch) return undefined
+    if (!(await localBranchExists(repo, baseBranch)) || !(await localBranchExists(repo, branch))) return undefined
+    let behind = 0
+    const cnt = await git(repo, ["rev-list", "--count", `${branch}..${baseBranch}`], { timeoutMs: 20_000 })
+    if (cnt.ok) behind = Number(cnt.stdout.trim()) || 0
+    const tree = await git(repo, ["merge-tree", "--write-tree", "--name-only", baseBranch, branch], { timeoutMs: 30_000 })
+    if (tree.ok) return { baseBranch, behind, conflict: false }
+    if (tree.exitCode === 1 && !tree.timedOut && !tree.errorCode && !tree.signal) {
+      const lines = tree.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const files = lines.filter((line, index) => !(index === 0 && /^[0-9a-f]{40,64}$/i.test(line))).slice(0, 20)
+      return { baseBranch, behind, conflict: true, ...(files.length ? { conflictFiles: files } : {}) }
+    }
+    return undefined
   }
 
   private async supersedeDoneFile(worker: WorkerRecord, oldHandled: string | null): Promise<{ deleted: boolean; line: string | null }> {
@@ -1799,7 +2050,7 @@ export class ProjectService {
           const isIdle = idleAt !== undefined && idleAt !== null && (!busyAt || idleAt >= busyAt)
           if (info && (isIdle || info.outcome)) {
             const bg = await this.sessionBackground(w.sessionID)
-            if (bg.length > 0) continue
+            if (bg.length > 0 && (w.backgroundResumes ?? 0) >= 1) continue
             const r = await this.onIdle(w.sessionID, undefined, { verifyIdle: true })
             if ((r as any).handled) reconciled.push({ taskId: t.id, ...(r as any) })
           }
@@ -2465,6 +2716,7 @@ export class ProjectService {
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
       const reportFile = await readText(this.reportPath(store, task.id))
+      if (!args.full) return { ok: true, task: taskDigest(task, reportFile) }
       const coordinatorNotes = await readText(path.join(store.internal, `${task.id}-coordinator.md`))
       const display = taskDisplay(task)
       if (reportFile) {
@@ -2629,6 +2881,8 @@ export class ProjectService {
         if (workerIsActive(task.worker)) {
           return { ok: false, error: `Task ${task.id} still has an active worker; wait for its result or interrupt it before moving to For Review.` }
         }
+        const untracked = await this.untrackedFilesInCheckout(task)
+        task.untrackedFiles = untracked.length ? untracked : undefined
         task.status = "For Review"
         if (task.worker) {
           if (task.worker.status !== "cancelled") task.worker.status = "finished"
@@ -2637,7 +2891,11 @@ export class ProjectService {
         }
         task.updatedAt = now
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} moved to For Review.`)
-        return { ok: true, task: taskDisplay(task) }
+        return {
+          ok: true,
+          task: taskDisplay(task),
+          ...(untracked.length ? { warning: `Untracked files in ${task.id} checkout: ${untracked.join(", ")}. Commit or remove them before merging.` } : {}),
+        }
       }
       if (status === "Done") {
         if (task.status === "Done") return { ok: true, already: true, task: taskDisplay(task) }
@@ -2647,7 +2905,14 @@ export class ProjectService {
           if (task.worker.sessionID) toInterrupt.push({ sessionID: task.worker.sessionID, runtime: workerRuntimeOf(task.worker) })
         }
         if (task.worker) {
-          if (task.worker.status === "running" || task.worker.status === "starting" || task.worker.status === "finishing") task.worker.status = "cancelled"
+          if (
+            task.worker.status === "running" ||
+            task.worker.status === "starting" ||
+            task.worker.status === "finishing" ||
+            task.worker.status === "paused"
+          ) {
+            task.worker.status = "cancelled"
+          }
           task.worker.pending = null
           task.worker.notifyPending = null
         }
@@ -2768,7 +3033,13 @@ export class ProjectService {
       await fsp.writeFile(file, `${existing}${header}${line}`, "utf8")
       task.updatedAt = Date.now()
       await this.writeProjectDocs(store, state)
-      return { ok: true, taskId: task.id, notesFile: toPosix(file), note: text }
+      return {
+        ok: true,
+        taskId: task.id,
+        notesFile: toPosix(file),
+        note: text,
+        ...(text.length > 800 ? { warning: `Note is ${text.length} chars; coordinator notes are re-sent on full task get requests. Keep notes under ~800 chars.` } : {}),
+      }
     })
   }
 
@@ -2833,10 +3104,64 @@ export class ProjectService {
     if (action === "spawn") return this.spawnWorker(caller, slug, args ?? {}, { replacement: false })
     if (action === "steer") return this.steerWorker(caller, slug, args ?? {})
     if (action === "replace") return this.steerWorker(caller, slug, { ...(args ?? {}), replace: true })
+    if (action === "pause" || action === "stop") return this.pauseWorker(caller, slug, args ?? {})
     if (action === "result" || action === "get") {
       return this.taskAction(caller, { action: "get", slug, taskId: args?.taskId })
     }
     throw new Error(`Unknown worker action '${action}'.`)
+  }
+
+  private async pauseWorker(caller: Caller, slug: string, args: any): Promise<ToolResult> {
+    const taskId = String(args.taskId ?? "")
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before pausing a worker." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before pausing a worker." }
+      const task = this.taskById(state, taskId)
+      if (!task) return { ok: false, error: `Task '${taskId}' was not found.` }
+      if (task.status === "Done" || task.status === "Canceled") return { ok: false, error: `Task ${task.id} is ${task.status}.` }
+      const worker = task.worker
+      if (!worker) return { ok: false, error: `Task ${task.id} has no worker to pause.` }
+      if (worker.status === "paused") {
+        return { ok: true, already: true, paused: true, taskId: task.id, worker: taskWorkerSummary(task), task: steerTaskSummary(task) }
+      }
+      if (worker.status === "finishing") {
+        return { ok: false, error: `Task ${task.id} is finishing; wait for its result wake before pausing.` }
+      }
+      if (worker.status !== "starting" && worker.status !== "running") {
+        return { ok: false, error: `Worker for task ${task.id} is ${worker.status}; only an active worker can be paused.` }
+      }
+      if (task.awaitingOwner) {
+        return { ok: false, error: `Task ${task.id} is waiting on the owner; answer it instead of pausing the worker.` }
+      }
+      const now = Date.now()
+      const previousStatus = worker.status
+      const previousRunningSince = worker.runningSince
+      // Persist the paused state before interrupting so a fast idle hook ignores the interruption.
+      worker.status = "paused"
+      worker.expectedCancel = false
+      worker.pending = null
+      worker.notifyPending = null
+      worker.finishingSince = undefined
+      worker.stoppedReason = "paused by coordinator"
+      task.updatedAt = now
+      await this.writeProjectDocs(store, state)
+      let interrupted: { ok: boolean; error?: string }
+      try {
+        interrupted = await this.interruptBackendWorker(worker)
+      } catch (err: any) {
+        interrupted = { ok: false, error: String(err?.message ?? err) }
+      }
+      if (!interrupted.ok) {
+        worker.status = previousStatus
+        worker.runningSince = previousRunningSince
+        worker.stoppedReason = undefined
+        task.updatedAt = Date.now()
+        await this.writeProjectDocs(store, state).catch(() => {})
+        return { ok: false, error: `Could not pause worker for task ${task.id}: ${interrupted.error ?? "interrupt failed"}` }
+      }
+      await this.writeProjectDocs(store, state, `${dateString(now)} - ${task.id} worker paused (attempt ${worker.attempt}).`).catch(() => {})
+      return { ok: true, paused: true, taskId: task.id, worker: taskWorkerSummary(task), task: steerTaskSummary(task) }
+    })
   }
 
   private async spawnWorker(
@@ -3148,6 +3473,8 @@ export class ProjectService {
       task.ownerQuestion = null
       task.archiveStopped = false
       task.stoppedByOwner = false
+      task.mergeCheck = undefined
+      task.untrackedFiles = undefined
       await this.writeProjectDocs(store, state, `${dateString()} — ${task.id} worker ${workerName} started.`)
 
       // Remove any stale done line before delivering the kickoff, so a fast new result is never treated as stale.
@@ -3492,6 +3819,8 @@ export class ProjectService {
         task.status = "In Progress"
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.mergeCheck = undefined
+        task.untrackedFiles = undefined
         task.noDoneStops = 0
         task.issueHead = null
         task.issueTokens = []
@@ -3656,6 +3985,8 @@ export class ProjectService {
         worker.report = undefined
         worker.expectedCancel = false
         worker.notifyPending = null
+        worker.transientResumes = 0
+        worker.backgroundResumes = 0
         if (kind === "answer") {
           task.awaitingOwner = false
           task.ownerQuestion = null
@@ -3665,6 +3996,8 @@ export class ProjectService {
         task.status = "In Progress"
         task.archiveStopped = false
         task.stoppedByOwner = false
+        task.mergeCheck = undefined
+        task.untrackedFiles = undefined
         if (task.retargetPending) {
           task.retargetPending = false
           if (task.retargetBaseRef) task.pr = { ...(task.pr ?? {}), baseRef: task.retargetBaseRef }
@@ -4842,6 +5175,10 @@ export class ProjectService {
       if (task.status !== "For Review") {
         return { ok: false, merged: false, error: `Task ${task.id} is ${task.status}; move it to For Review after the checks pass before merging.` }
       }
+      const untracked = task.form === "shared" ? [] : await this.untrackedFilesInCheckout(task)
+      const untrackedWarning = untracked.length
+        ? { untrackedFiles: untracked, warning: `Task ${task.id} checkout has untracked files not in this merge: ${untracked.join(", ")}` }
+        : {}
       const now = Date.now()
       const markChildren = (baseRef: string | null) => this.markChildrenForRetargetLocked(state, task, baseRef, null, now)
       if (task.form === "shared") {
@@ -4914,6 +5251,7 @@ export class ProjectService {
               branch,
               baseBranch,
               error: `Merging ${branch} into ${baseBranch} has conflicts. Steer the worker to merge ${baseBranch} into its branch, resolve the conflicts, run the checks, and commit.`,
+              ...untrackedWarning,
               conflictOutput: (tree.stdout || tree.stderr || "").slice(0, 2000),
             }
           }
@@ -4925,6 +5263,7 @@ export class ProjectService {
           if (!sw.ok) return { ok: false, merged: false, error: `Could not switch the shared checkout to ${baseBranch}: ${sw.message}` }
           switched = true
         }
+        const preMergeHead = await headSha(repo)
         const merge = await git(repo, ["merge", "--no-edit", "--no-ff", branch], { timeoutMs: 120000 })
         if (!merge.ok) {
           await git(repo, ["merge", "--abort"]).catch(() => {})
@@ -4948,6 +5287,11 @@ export class ProjectService {
         task.mergeCommit = commit
         task.mergeBaseBranch = baseBranch
         task.updatedAt = now
+        let summary = ""
+        if (preMergeHead && commit) {
+          const stat = await git(repo, ["diff", "--shortstat", preMergeHead, commit], { timeoutMs: 30_000 })
+          summary = (stat.stdout || stat.stderr || "").trim()
+        }
         const children = markChildren(baseBranch)
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} merged ${branch} into ${baseBranch} locally.`)
         return {
@@ -4959,10 +5303,12 @@ export class ProjectService {
           branch,
           baseBranch,
           commit,
+          ...(summary ? { summary } : {}),
           switchedBack,
           ...(switchBackWarning ? { warnings: [switchBackWarning] } : {}),
+          ...untrackedWarning,
           childrenMarkedForRetarget: children,
-          output: (merge.stdout || merge.stderr || "").trim(),
+          ...(args.verbose ? { output: (merge.stdout || merge.stderr || "").trim() } : {}),
         }
       })
     })
@@ -5502,10 +5848,6 @@ export class ProjectService {
 
   async onIdle(sessionID: string, background?: any[], options?: { verifyIdle?: boolean }): Promise<ToolResult> {
     if (!sessionID) return { ok: true, handled: false }
-    if (Array.isArray(background) && background.length > 0) {
-      // The session still owns a background shell/subagent; OpenCode fires this hook again when that work reports.
-      return { ok: true, handled: false, reason: "background work outstanding" }
-    }
     if (options?.verifyIdle) {
       // Hook delivery and retries verify the session is genuinely idle; a test/direct call may skip the lookup.
       try {
@@ -5540,7 +5882,7 @@ export class ProjectService {
         // A freshly created/steered worker can emit an early idle before its kickoff/steer is delivered.
         // Ask the caller to re-check shortly instead of declaring "no done line".
         const earlyLine = await this.readDoneFile(worker.doneFile)
-        if (!earlyLine) {
+        if (!earlyLine && !(Array.isArray(background) && background.length > 0)) {
           const startingGrace = worker.status === "starting" && now - worker.startedAt < 15_000
           const runningGrace = Boolean(worker.runningSince && now - worker.runningSince < 10_000)
           if (startingGrace || runningGrace) {
@@ -5568,6 +5910,19 @@ export class ProjectService {
         await this.writeProjectDocs(store, state)
         return { done: true as const, result: { ok: true, handled: true, suppressed: true, taskId: task.id } }
       }
+      if (Array.isArray(background) && background.length > 0) {
+        const doneLine = await this.tidyDoneFileArtifacts(task, worker, await this.readDoneFile(worker.doneFile))
+        if (!doneLine) {
+          // The session still owns background work. Nudge it once to wait in the foreground instead of
+          // ending its turn; after that, let the background work report and the idle hook fire again.
+          if ((worker.backgroundResumes ?? 0) < 1) {
+            const plan = this.planAutoResume(task, worker, state, "background")
+            await this.writeProjectDocs(store, state)
+            return { done: true as const, result: { ok: true, handled: false, autoResume: plan, reason: "background work outstanding" } }
+          }
+          return { done: true as const, result: { ok: true, handled: false, backgroundOutstanding: true, reason: "background work outstanding" } }
+        }
+      }
       worker.status = "finishing"
       worker.finishingSince = now
       task.updatedAt = now
@@ -5580,7 +5935,11 @@ export class ProjectService {
         storeInternal: store.internal,
       }
     })
-    if (phase1.done) return phase1.result
+    if (phase1.done) {
+      const result = phase1.result as any
+      if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      return phase1.result
+    }
 
     // Slow reads happen outside the lock.
     let reply = ""
@@ -5601,10 +5960,18 @@ export class ProjectService {
       const now = Date.now()
       const reportFile = this.reportPath(store, task.id)
       const existingReport = await readText(reportFile)
-      const doneLine = await this.readDoneFile(worker.doneFile)
+      const doneLine = await this.tidyDoneFileArtifacts(task, worker, await this.readDoneFile(worker.doneFile))
       if (!doneLine && runningBackground.length > 0) {
         // The worker's turn ended while its own background work is still running; let it wake again
         // when that work reports instead of finalizing it as a missing done file.
+        if ((worker.backgroundResumes ?? 0) < 1) {
+          const plan = this.planAutoResume(task, worker, state, "background")
+          await this.writeProjectDocs(store, state)
+          return {
+            done: true as const,
+            result: { ok: true, handled: false, autoResume: plan, reason: "background work outstanding", background: runningBackground },
+          }
+        }
         worker.status = "running"
         worker.finishingSince = undefined
         worker.runningSince = Date.now()
@@ -5615,11 +5982,18 @@ export class ProjectService {
           result: { ok: true, handled: false, backgroundOutstanding: true, reason: "background work outstanding", background: runningBackground },
         }
       }
+      if (!doneLine && sessionError && isTransientSessionError(sessionError) && (worker.transientResumes ?? 0) < 1) {
+        // A single transient interruption gets one automatic continuation before the coordinator is bothered.
+        const plan = this.planAutoResume(task, worker, state, "transient", sessionError)
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: false, autoResume: plan, reason: "transient session error" } }
+      }
       worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
       if (!existingReport && worker.report) {
         await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
       }
       recordWorkerCompletion(task, worker, doneLine, sessionError, now)
+      task.mergeCheck = worker.status === "finished" && isCommitHashLine(doneLine) ? await this.completionMergeCheck(task) : undefined
       // Lease the direct delivery for 30 seconds; retryPendingNotifications delivers it if this call crashes or fails.
       const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
@@ -5653,7 +6027,11 @@ export class ProjectService {
       }).catch(() => {})
       throw err
     }
-    if (phase2.done) return phase2.result
+    if (phase2.done) {
+      const result = phase2.result as any
+      if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      return phase2.result
+    }
 
     return this.deliverWorkerWake(slug, phase2.taskId, sessionID, phase1.attempt, phase2.claimNextAt, phase2)
   }
@@ -5757,14 +6135,20 @@ export class ProjectService {
       }
       const reportFile = this.reportPath(store, task.id)
       const existingReport = await readText(reportFile)
-      const doneLine = await this.readDoneFile(worker.doneFile)
+      const doneLine = await this.tidyDoneFileArtifacts(task, worker, await this.readDoneFile(worker.doneFile))
       const reply = String(input.reply ?? "").trim()
       const sessionError = String(input.sessionError ?? "").trim()
+      if (!doneLine && sessionError && isTransientSessionError(sessionError) && (worker.transientResumes ?? 0) < 1) {
+        const plan = this.planAutoResume(task, worker, state, "transient", sessionError)
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: false, autoResume: plan, reason: "transient session error", taskId: task.id } }
+      }
       worker.report = reply || worker.report || existingReport || (sessionError ? `Session error: ${sessionError}` : "")
       if (!existingReport && worker.report) {
         await writeFileEnsured(reportFile, worker.report.endsWith("\n") ? worker.report : worker.report + "\n")
       }
       recordWorkerCompletion(task, worker, doneLine, sessionError, now)
+      task.mergeCheck = worker.status === "finished" && isCommitHashLine(doneLine) ? await this.completionMergeCheck(task) : undefined
       const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
       task.updatedAt = now
@@ -5782,7 +6166,11 @@ export class ProjectService {
         ownerSessionID: worker.ownerSessionID ?? null,
       }
     })
-    if (phase.done) return phase.result
+    if (phase.done) {
+      const result = phase.result as any
+      if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      return phase.result
+    }
     return this.deliverWorkerWake(slug, phase.taskId, sessionID, attempt, phase.claimNextAt, phase)
   }
 

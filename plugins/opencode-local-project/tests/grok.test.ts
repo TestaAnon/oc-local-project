@@ -787,4 +787,26 @@ describe("grok-cli worker runtime", () => {
     await sleep(100)
     expect(t.ctx.synthetics.length).toBe(1)
   })
+
+  test("a transient Grok prompt error auto-resumes once and finishes normally", async () => {
+    const t = await setup("groktransient")
+    const spawn = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "spawn",
+      taskId: t.taskId,
+      runtime: "grok-cli",
+      model: "grok/grok-4.7#high",
+      goal: "Do the thing [FAKE_PROMPT_ERROR:Step interrupted] and finish.",
+    })
+    expect(spawn.ok).toBe(true)
+    const prompts = await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 2, "auto-resume prompt")
+    expect(prompts[1].text).toContain("Step interrupted")
+    expect(t.ctx.synthetics.length).toBe(0)
+    await writeDone(t.repo, t.taskId, "none")
+    const done = await waitForWorker(t.store, t.taskId, (w) => w.status === "finished", "auto-resumed worker finish")
+    expect(done.worker.attempt).toBe(1)
+    expect(done.worker.transientResumes).toBe(1)
+    await waitFor(() => t.ctx.synthetics.length === 1, "finished wake")
+    expect(t.ctx.synthetics[0].text).toContain("finished")
+  })
 })
