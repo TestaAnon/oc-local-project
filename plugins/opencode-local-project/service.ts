@@ -313,9 +313,18 @@ function runningBackgroundFromMessages(messages: any[]): string[] {
     }
     if (m.type === "assistant" && Array.isArray(m.content)) {
       for (const p of m.content) {
-        if (p && p.type === "tool" && String(p.state?.status ?? "").toLowerCase() === "running") {
-          out.push(`tool ${String(p.name ?? p.id ?? "running")}`)
-        }
+        if (!p || p.type !== "tool") continue
+        const state = p.state ?? {}
+        const meta = state.metadata ?? {}
+        const stateRunning = String(state.status ?? "").toLowerCase() === "running"
+        const metaRunning = String(meta.status ?? "").toLowerCase() === "running"
+        if (!stateRunning && !metaRunning) continue
+        const pid = Number(meta.pid)
+        // A backgrounded tool can report status "completed" while its metadata still says running
+        // and carries the live shell PID (OpenCode shell tool with background: true).
+        if (!stateRunning && Number.isFinite(pid) && pid > 0 && !isProcessAlive(pid)) continue
+        const detail = meta.shellID || (Number.isFinite(pid) && pid > 0) ? ` (${meta.shellID ?? "background"}${Number.isFinite(pid) && pid > 0 ? ` pid ${pid}` : ""})` : ""
+        out.push(`tool ${String(p.name ?? p.id ?? "running")}${detail}`)
       }
     }
   }
@@ -815,7 +824,7 @@ export class ProjectService {
     const doneFile = worker.doneFile || this.doneFilePath(state.workspace, task.id)
     const message =
       reason === "background"
-        ? "Background processes from your session are still running. Wait for them in the foreground (poll or wait), then run the done-bar checks and continue the task. Do not end your turn while they run."
+        ? "Background processes from your session are still running. Wait for them in the foreground (poll or wait) until they finish; do not end your turn while a background command is running. Then run the done-bar checks and continue the task."
         : `Your previous turn ended before the done file was written because of a transient session error (${detail || "interrupted"}). Continue the same task now: finish the remaining work, run the done-bar checks, and write the done file.`
     const prompt = buildSteerPrompt({ task, workerName: worker.name, token: worker.attempt, checkout, doneFile, message })
     task.updatedAt = now

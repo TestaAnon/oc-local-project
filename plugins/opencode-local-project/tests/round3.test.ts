@@ -1353,6 +1353,44 @@ describe("round 3 audit fixes and features", () => {
     expect(t.ctx.synthetics.length).toBe(0)
   })
 
+  test("a backgrounded shell tool with live metadata auto-resumes instead of stopping", async () => {
+    const t = await setup("bgmetaresume")
+    const taskId = `${t.prefix}-1`
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const sid = spawn.worker.sessionID
+    const sf = path.join(t.store, "state.json")
+    const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+    s.tasks[0].worker.runningSince = Date.now() - 20_000
+    await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    t.ctx.contexts.set(sid, [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool",
+            name: "shell",
+            state: {
+              status: "completed",
+              input: { command: "python long_gpu_pass.py", background: true },
+              metadata: { status: "running", shellID: "sh_bg", pid: process.pid },
+            },
+          },
+        ],
+      },
+    ])
+    const before = t.ctx.prompts.length
+    const res = await t.service.onIdle(sid)
+    expect(res.handled).toBe(false)
+    expect((res as any).autoResumed).toBe(true)
+    expect(t.ctx.prompts.length).toBe(before + 1)
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Wait for them in the foreground")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("do not end your turn while a background command is running")
+    expect(t.ctx.synthetics.length).toBe(0)
+    const state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.status).toBe("running")
+    expect(state.tasks[0].worker.backgroundResumes).toBe(1)
+  })
+
   test("a transient session error auto-resumes once, then stops on a repeated failure", async () => {
     const t = await setup("transientresume")
     const taskId = `${t.prefix}-1`
