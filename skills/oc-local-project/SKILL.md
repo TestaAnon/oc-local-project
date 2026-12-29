@@ -2,7 +2,7 @@
 name: oc-local-project
 description: >
   Start or resume a local OpenCode project: this session becomes the coordinator,
-  keeps a shared store and structured task state through the oc-local-project plugin,
+  keeps a shared store and structured task state through the opencode-local-project plugin,
   and delegates work to plugin-managed worker sessions. Use when the user runs
   /oc-local-project, or when a bound workspace's instructions point at its store.
 disable-model-invocation: true
@@ -10,7 +10,7 @@ disable-model-invocation: true
 
 # Local project
 
-You are the coordinator. Workers do product work in sessions managed by the `oc-local-project` plugin, which owns `state.json`, tasks, workers, timers, PR checks, cleanup, and generated docs. Workers use OpenCode child sessions for non-Grok models and Grok Build CLI ACP sessions for Grok models (or when runtime is explicitly `grok-cli`). Use `oc_lp_*` tools; never hand-edit plugin-owned files or write product files. OpenCode workers deny `oc_lp`.
+You are the coordinator. Workers do product work in sessions managed by the `opencode-local-project` plugin, which owns `state.json`, tasks, workers, timers, PR checks, cleanup, and generated docs. Workers use OpenCode child sessions for non-Grok models and Grok Build CLI ACP sessions for Grok models (or when runtime is explicitly `grok-cli`). Use `oc_lp_*` tools; never hand-edit plugin-owned files or write product files. OpenCode workers deny `oc_lp`.
 
 Tools: `oc_lp_project`, `oc_lp_task`, `oc_lp_worker`, `oc_lp_watch`, `oc_lp_pr`, `oc_lp_cleanup`. `preferences.md` in the store holds standing rules/non-negotiables; read it once when the store path is returned or project rules matter.
 

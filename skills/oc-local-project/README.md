@@ -4,7 +4,7 @@ An OpenCode V2 port of [TestaAnon/local-project](https://github.com/TestaAnon/lo
 
 ## Installed files
 
-- `~/.config/opencode/plugins/oc-local-project/` — the native OpenCode plugin. It owns `state.json`, generated `notes.md` and `handoff.md`, task and worker records, attempt tokens, redirect counts, worker sessions (OpenCode child sessions or Grok Build CLI ACP sessions), timers/subscriptions, PR checks, cleanup, and the kickoff templates under `templates/`.
+- `~/.config/opencode/plugins/opencode-local-project/` — the native OpenCode plugin. It owns `state.json`, generated `notes.md` and `handoff.md`, task and worker records, attempt tokens, redirect counts, worker sessions (OpenCode child sessions or Grok Build CLI ACP sessions), timers/subscriptions, PR checks, cleanup, and the kickoff templates under `templates/`.
 - `~/.config/opencode/skills/oc-local-project/SKILL.md` and `README.md` — the coordinator skill (policy, judgment, and how to use the plugin tools).
 - `~/.config/opencode/commands/oc-local-project.md` — the `/oc-local-project` command.
 - `~/.config/opencode/agents/oc-local-project.md` — the coordinator agent. Edits are denied by default, with allow rules for the store under `.local/share/opencode/local-projects/` and `~/.local/share/opencode/local-projects/`, the binding file, done files, `.gitignore`, and `.git/info/exclude`. Its prompt loads the skill for natural-language requests and when a binding file applies.

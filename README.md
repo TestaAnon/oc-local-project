@@ -1,10 +1,10 @@
-# oc-local-project
+# opencode-local-project
 
-Current plugin version: **0.5.0**.
+Current plugin version: **0.5.1**.
 
 A local, non-cloud version of the Grok Build Projects workflow for OpenCode V2 (tested on 2.6.7+). The session that starts it becomes the coordinator of a local project: it keeps a persistent store on disk, binds the workspace so later sessions pick the project up, and delegates product work to plugin-managed worker sessions (OpenCode by default, or Grok CLI via ACP when configured).
 
-This release is **plugin-first**. The deterministic parts — task state, attempt tokens, redirects, worker sessions, timers, subscriptions, PR checks, archive/stop, cleanup, worktree setup, and rollback — live in a native OpenCode plugin (`plugins/oc-local-project`). The skill, agent, command, and templates hold policy and judgment.
+This release is **plugin-first**. The deterministic parts — task state, attempt tokens, redirects, worker sessions, timers, subscriptions, PR checks, archive/stop, cleanup, worktree setup, and rollback — live in a native OpenCode plugin (`plugins/opencode-local-project`). The skill, agent, command, and templates hold policy and judgment.
 
 ## What it provides
 
@@ -24,7 +24,7 @@ This release is **plugin-first**. The deterministic parts — task state, attemp
 ## Repository layout
 
 ```text
-plugins/oc-local-project/
+plugins/opencode-local-project/
   index.ts                 plugin entry: tool registration, idle hook, timer scheduler
   service.ts               project/task/worker/watch/PR/cleanup operations
   state.ts                 state schema, generated docs, binding files
@@ -56,9 +56,9 @@ PowerShell:
 $src = (Get-Location).Path
 $dst = Join-Path $HOME '.config\opencode'
 New-Item -ItemType Directory -Force -Path (Join-Path $dst 'plugins'), (Join-Path $dst 'skills'), (Join-Path $dst 'agents'), (Join-Path $dst 'commands') | Out-Null
-if (Test-Path (Join-Path $dst 'plugins\oc-local-project')) { Remove-Item -Recurse -Force (Join-Path $dst 'plugins\oc-local-project') }
+if (Test-Path (Join-Path $dst 'plugins\opencode-local-project')) { Remove-Item -Recurse -Force (Join-Path $dst 'plugins\opencode-local-project') }
 if (Test-Path (Join-Path $dst 'skills\oc-local-project')) { Remove-Item -Recurse -Force (Join-Path $dst 'skills\oc-local-project') }
-Copy-Item -Recurse -Force (Join-Path $src 'plugins\oc-local-project') (Join-Path $dst 'plugins')
+Copy-Item -Recurse -Force (Join-Path $src 'plugins\opencode-local-project') (Join-Path $dst 'plugins')
 Copy-Item -Recurse -Force (Join-Path $src 'skills\oc-local-project') (Join-Path $dst 'skills')
 Copy-Item -Force (Join-Path $src 'agents\*.md') (Join-Path $dst 'agents')
 Copy-Item -Force (Join-Path $src 'commands\oc-local-project.md') (Join-Path $dst 'commands')
@@ -69,8 +69,8 @@ POSIX shell:
 ```sh
 dst="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 mkdir -p "$dst/plugins" "$dst/skills" "$dst/agents" "$dst/commands"
-rm -rf "$dst/plugins/oc-local-project" "$dst/skills/oc-local-project"
-cp -R plugins/oc-local-project "$dst/plugins/"
+rm -rf "$dst/plugins/opencode-local-project" "$dst/skills/oc-local-project"
+cp -R plugins/opencode-local-project "$dst/plugins/"
 cp -R skills/oc-local-project "$dst/skills/"
 cp agents/*.md "$dst/agents/"
 cp commands/oc-local-project.md "$dst/commands/"
@@ -84,7 +84,7 @@ cp commands/oc-local-project.md "$dst/commands/"
 }
 ```
 
-3. Restart OpenCode (or reload it) so the plugin loads. Check with `opencode plugin list` (it should list `oc-local-project`) and `opencode debug agents` (both `oc-local-project` and `oc-local-project-worker` should appear). Then use `/oc-local-project`.
+3. Restart OpenCode (or reload it) so the plugin loads. Check with `opencode plugin list` (it should list `opencode-local-project`) and `opencode debug agents` (both `oc-local-project` and `oc-local-project-worker` should appear). Then use `/oc-local-project`.
 
 ### Upgrading from the earlier prose-only version
 
@@ -132,7 +132,7 @@ All tools are registered with `options.permission = "oc_lp"`; the worker agent d
 The plugin source runs inside OpenCode's bundled Bun runtime with only Node built-ins and `@opencode/plugin`. To run the repository tests with a local Bun:
 
 ```sh
-cd plugins/oc-local-project
+cd plugins/opencode-local-project
 bun test --timeout 60000
 ```
 

@@ -79,7 +79,7 @@ function inputSchema(names: string[]) {
 }
 
 export default Plugin.define({
-  id: "oc-local-project",
+  id: "opencode-local-project",
   async setup(ctx) {
     const service = new ProjectService(ctx, { templatesDir: path.join(here, "templates") })
     const eventController = new AbortController()
