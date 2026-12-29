@@ -619,9 +619,6 @@ export function projectBrief(state: ProjectState): any {
     prefix: state.prefix,
     workspace: state.workspace,
     ...(state.extraWorkspaces.length ? { extraWorkspaces: state.extraWorkspaces } : {}),
-    archived: state.archived,
-    ownerStop: state.ownerStop,
-    coordinatorSessionID: state.coordinatorSessionID ?? null,
     ...(state.workerRuntime && state.workerRuntime !== "opencode" ? { workerRuntime: state.workerRuntime } : {}),
     ...(state.workerModel ? { workerModel: state.workerModel } : {}),
     ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
@@ -663,17 +660,64 @@ export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: bool
   return out
 }
 
-export function taskDisplay(task: TaskRecord): any {
-  const worker = task.worker
+export function workerDisplay(w: WorkerRecord | null | undefined): any {
+  if (!w) return null
+  const pending = w.pending ? { line: w.pending.line, report: w.pending.report, ...(w.pending.reason ? { reason: w.pending.reason } : {}) } : null
   return {
-    ...task,
-    worker: worker
-      ? {
-          ...worker,
-          pending: worker.pending ? { ...worker.pending, report: worker.pending.report } : null,
-        }
-      : null,
+    name: w.name,
+    sessionID: w.sessionID,
+    ...(w.ownerSessionID ? { ownerSessionID: w.ownerSessionID } : {}),
+    ...(w.runtime && w.runtime !== "opencode" ? { runtime: w.runtime } : {}),
+    ...(w.model ? { model: w.model } : {}),
+    attempt: w.attempt,
+    redirects: w.redirects,
+    status: w.status,
+    doneFile: w.doneFile,
+    handledLine: w.handledLine ?? null,
+    ...(w.supersededLine ? { supersededLine: w.supersededLine } : {}),
+    pending,
+    ...(w.report && !(pending && pending.report === w.report) ? { report: w.report } : {}),
+    ...(w.stoppedReason ? { stoppedReason: w.stoppedReason } : {}),
+    ...(w.expectedCancel ? { expectedCancel: true } : {}),
   }
+}
+
+export function taskDisplay(task: TaskRecord): any {
+  const out: any = {
+    id: task.id,
+    title: task.title,
+    status: task.status,
+    form: task.form,
+    repo: task.repo,
+    awaitingOwner: Boolean(task.awaitingOwner),
+    worker: workerDisplay(task.worker),
+  }
+  if (task.goal) out.goal = task.goal
+  if (task.doneBar) out.doneBar = task.doneBar
+  if (task.constraints) out.constraints = task.constraints
+  if (task.runtime) out.runtime = task.runtime
+  if (task.tag) out.tag = task.tag
+  if (task.goalId) out.goalId = task.goalId
+  if (task.parentId) out.parentId = task.parentId
+  if (task.pr) out.pr = task.pr
+  if (task.shipPr) out.shipPr = true
+  if (task.joins?.length) out.joins = task.joins
+  if (task.doc) out.doc = task.doc
+  if (task.checkout) out.checkout = task.checkout
+  if (task.branch) out.branch = task.branch
+  if (task.sharedBranch) out.sharedBranch = task.sharedBranch
+  if (task.ownerQuestion) out.ownerQuestion = task.ownerQuestion
+  if (task.checkoutBlocker?.length) out.checkoutBlocker = task.checkoutBlocker
+  if (task.holdBranch !== undefined) out.holdBranch = task.holdBranch
+  if (task.archiveStopped) out.archiveStopped = true
+  if (task.stoppedByOwner) out.stoppedByOwner = true
+  if (task.retargetPending) out.retargetPending = true
+  if (task.retargetBaseRef) out.retargetBaseRef = task.retargetBaseRef
+  if (task.remainingBranches?.length) out.remainingBranches = task.remainingBranches
+  if (task.mergedAt) out.mergedAt = task.mergedAt
+  if (task.mergeCommit) out.mergeCommit = task.mergeCommit
+  if (task.cleanedAt) out.cleanedAt = task.cleanedAt
+  return out
 }
 
 export function projectSummary(state: ProjectState): any {
@@ -682,13 +726,13 @@ export function projectSummary(state: ProjectState): any {
     name: state.name,
     prefix: state.prefix,
     workspace: state.workspace,
-    extraWorkspaces: state.extraWorkspaces,
+    ...(state.extraWorkspaces.length ? { extraWorkspaces: state.extraWorkspaces } : {}),
     archived: state.archived,
     ownerStop: state.ownerStop,
-    coordinatorSessionID: state.coordinatorSessionID ?? null,
-    workerRuntime: state.workerRuntime ?? null,
-    workerModel: state.workerModel ?? null,
-    workerModels: state.workerModels ?? {},
+    ...(state.coordinatorSessionID ? { coordinatorSessionID: state.coordinatorSessionID } : {}),
+    ...(state.workerRuntime && state.workerRuntime !== "opencode" ? { workerRuntime: state.workerRuntime } : {}),
+    ...(state.workerModel ? { workerModel: state.workerModel } : {}),
+    ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
     inProgress: state.tasks.filter((t) => t.status === "In Progress").map((t) => ({ id: t.id, title: t.title, worker: t.worker?.name ?? null, status: t.worker?.status ?? null })),
     forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => ({ id: t.id, title: t.title })),
     queued: state.tasks.filter((t) => t.status === "Queued").map((t) => ({ id: t.id, title: t.title })),
@@ -701,6 +745,6 @@ export function projectSummary(state: ProjectState): any {
         taskId: (w as any).taskId ?? null,
         nextDueAt: w.kind === "report" ? w.at : (w as any).nextDueAt,
       })),
-    overnight: state.overnight ?? null,
+    ...(state.overnight && (state.overnight.inEffect || state.overnight.reportDue || state.overnight.planFile) ? { overnight: state.overnight } : {}),
   }
 }

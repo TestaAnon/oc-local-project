@@ -1,6 +1,6 @@
 # opencode-local-project
 
-Current plugin version: **0.5.1**.
+Current plugin version: **0.5.2**.
 
 A local, non-cloud version of the Grok Build Projects workflow for OpenCode V2 (tested on 2.6.7+). The session you talk to is the **coordinator**: it keeps the project store, splits work into tasks, starts workers, checks their results, and decides merges. A **worker** is a separate session that does one task, runs its checks, and reports back. Workers run in OpenCode by default, or through Grok CLI via ACP when configured.
 

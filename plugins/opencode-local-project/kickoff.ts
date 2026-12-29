@@ -56,8 +56,7 @@ export async function buildKickoff(input: {
   const shipText = stripLeadingHeading(shipTpl.trim())
 
   const lines: string[] = []
-  lines.push(`You are ${workerName} on task ${task.id}. You are a worker. The attempt token is ${token}.`)
-  lines.push(`Do the task. Do not spawn subagents.`)
+  lines.push(`The attempt token is ${token}. Do the task. Do not spawn subagents.`)
   lines.push("")
   lines.push("Done bar:")
   lines.push(task.doneBar?.trim() || "Complete the task and report what changed.")
@@ -77,7 +76,6 @@ export async function buildKickoff(input: {
   lines.push("")
   lines.push("Task context:")
   lines.push(`- Task id: ${task.id}`)
-  lines.push(`- Checkout: ${checkout}`)
   const branchText = branch || "(currently checked out branch)"
   const branchNote =
     task.form === "worktree"
@@ -86,12 +84,12 @@ export async function buildKickoff(input: {
         : ` (worktree branch coord/${task.id})`
       : " (shared checkout)"
   lines.push(`- Branch: ${branchText}${branchNote}`)
-  lines.push(`- Shared repository: ${task.repo}`)
+  lines.push(`- Repository: ${task.repo}`)
   lines.push(`- Done file: ${doneFile}`)
   lines.push(`- Store docs: ${toPosix(path.join(storeDir, "docs"))}/`)
   lines.push(`- Store internal: ${toPosix(path.join(storeDir, "internal"))}/`)
   if (task.pr?.number) lines.push(`- Pull request: #${task.pr.number}${task.pr.url ? ` (${task.pr.url})` : ""}`)
-  if (task.parentId) lines.push(`- Parent task: ${task.parentId}${task.retargetPending ? " (merged; retarget this task to the base branch as the retargeting section says)" : ""}`)
+  if (task.parentId) lines.push(`- Parent task: ${task.parentId}${task.retargetPending ? " (merged; retarget as below)" : ""}`)
   lines.push("")
   if (task.retargetPending && task.retargetBaseRef) {
     lines.push("Parent retargeting:")
@@ -146,10 +144,9 @@ export function buildSteerPrompt(input: {
   doneFile: string
   message: string
 }): string {
-  const { task, workerName, token, checkout, doneFile, message } = input
+  const { task, token, checkout, doneFile, message } = input
   return [
-    `You are ${workerName} on task ${task.id}. You are a worker. The attempt token is ${token}.`,
-    `Do the task. Do not spawn subagents.`,
+    `The attempt token is ${token}. Do the task. Do not spawn subagents.`,
     "",
     message.trim(),
     "",
@@ -157,8 +154,8 @@ export function buildSteerPrompt(input: {
     `Checkout: ${checkout}`,
     `Done file: ${doneFile}`,
     "",
-    `When this is complete, write one line to the done file (commit hash, none, stopped: <reason>, or stopped: owner: <question>) and report facts starting with \`done: ${token} <line>\`.`,
-    "Write to the same done file again after any fix; each report must use the current attempt token.",
+    `When complete, write one line to the done file (commit hash, none, stopped: <reason>, or stopped: owner: <question>) and report facts starting with \`done: ${token} <line>\`.`,
+    "Rewrite the done file after any fix with the current token.",
     "",
   ].join("\n")
 }

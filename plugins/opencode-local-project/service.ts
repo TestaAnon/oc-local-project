@@ -94,6 +94,7 @@ import {
   taskDisplay,
   taskIsActive,
   taskStatusBlocksWorker,
+  workerDisplay,
   writeAllBindings,
   writeBinding,
 } from "./state"
@@ -388,14 +389,13 @@ function looksLikeStubReport(text: string | null | undefined): boolean {
 
 function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRecord, doneLine: string | null): string {
   const reportPath = `internal/${task.id}.md`
-  const notesNote = `Note: ${reportPath} is the plugin's rolling report slot and is renamed to ${task.id}-attempt-<N>.md when the next attempt starts; coordinator notes added with oc_lp_task action "add_note" are kept in internal/${task.id}-coordinator.md.`
+  const wake = `oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true })`
   if (worker.status === "finished") {
     return (
       `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
-      `Report (first 500 chars; full report in ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
-      `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill. Run the checks before moving ${task.id} to For Review; if they fail or quality is short, call oc_lp_worker steer with the failure detail.\n` +
-      notesNote
+      `Report (first 500 chars; full: ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
+      `Call ${wake} and follow the skill. Verify checks before For Review; if short, steer with the details.`
     )
   }
   if (task.awaitingOwner) {
@@ -403,50 +403,38 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
       `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped with an owner question.\n` +
       `Done line: ${doneLine}\n` +
       `Question: ${task.ownerQuestion}\n` +
-      `Report (first 500 chars; full report in ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
-      `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and ask the owner this question. Do not steer or replace the worker until the owner answers.`
+      `Report (first 500 chars; full: ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
+      `Call ${wake} and ask the owner; don't steer or replace until they answer.`
     )
   }
   const stub = !doneLine && looksLikeStubReport(worker.report)
   const reportHeader = stub
     ? "Report (last message — no report written):"
-    : `Report (first 500 chars; full report in ${reportPath}):`
+    : `Report (first 500 chars; full: ${reportPath}):`
   const repeated = !doneLine && (task.noDoneStops ?? 0) >= 2
   return (
     `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
     `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
     `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
     `${reportHeader}\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
-    (repeated
-      ? `This looks like a repeated no-done-line stop; consider oc_lp_worker action "replace" with a fresh concise session instead of steering this one.\n`
-      : "") +
+    (repeated ? `A repeated no-done-line stop suggests oc_lp_worker action "replace" with a fresh concise session.\n` : "") +
     (task.stoppedByOwner
-      ? `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }), then call oc_lp_project action "stop" so the project is paused cleanly, tell the owner it is stopped, and send no steer until the owner says continue.`
-      : `Call oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true }) and follow the skill to fix or report this stop.\n` + notesNote)
+      ? `Call ${wake}, then oc_lp_project action "stop" to pause cleanly; tell the owner it is stopped and send no steer until they say continue.`
+      : `Call ${wake} and follow the skill to fix or report this stop.`)
   )
 }
 
 function taskWorkerSummary(task: TaskRecord): any {
-  const w = task.worker
-  if (!w) return null
+  return workerDisplay(task.worker)
+}
+
+function steerTaskSummary(task: TaskRecord): any {
   return {
-    name: w.name,
-    sessionID: w.sessionID,
-    ownerSessionID: w.ownerSessionID,
-    agent: w.agent,
-    ...(workerRuntimeOf(w) !== "opencode" ? { runtime: workerRuntimeOf(w) } : {}),
-    model: w.model ?? null,
-    attempt: w.attempt,
-    redirects: w.redirects,
-    status: w.status,
-    doneFile: w.doneFile,
-    handledLine: w.handledLine,
-    supersededLine: w.supersededLine,
-    pending: w.pending,
-    report: w.report ?? null,
-    stoppedReason: w.stoppedReason ?? null,
-    expectedCancel: w.expectedCancel ?? false,
-    notifyPending: w.notifyPending ?? null,
+    id: task.id,
+    status: task.status,
+    awaitingOwner: Boolean(task.awaitingOwner),
+    ...(task.ownerQuestion ? { ownerQuestion: task.ownerQuestion } : {}),
+    worker: workerDisplay(task.worker),
   }
 }
 
@@ -1472,18 +1460,16 @@ export class ProjectService {
         ok: true,
         project: projectSummary(state),
         store: toPosix(store.dir),
-        tasks: state.tasks.map(taskDisplay),
+        tasks: state.tasks.map((t) => taskBrief(t)),
         bindings,
-        userPreferences,
+        ...(userPreferences.lines.length ? { userPreferences } : {}),
         gitIdentity: gitIdentity
           ? {
               ok: gitIdentity.ok,
               identity: gitIdentity.identity ?? null,
               needsApproval,
-              files: gitIdentity.files ?? [],
-              secrets: [...new Set([...(gitIdentity.secrets ?? []), ...approvalSecrets])],
-              createdGitignore: Boolean(gitIdentity.createdGitignore) || approvalGitignore,
-              message: gitIdentity.message,
+              ...(gitIdentity.message ? { message: gitIdentity.message } : {}),
+              ...(Boolean(gitIdentity.createdGitignore) || approvalGitignore ? { createdGitignore: true } : {}),
             }
           : null,
         needsInitialCommitApproval: needsApproval,
@@ -1783,7 +1769,7 @@ export class ProjectService {
         ...(relocation ? { relocation } : {}),
         ...(checkoutRecovery.length ? { checkoutRecovery } : {}),
         joinReady,
-        overnight: state.overnight ?? null,
+        ...(state.overnight && (state.overnight.inEffect || state.overnight.reportDue || state.overnight.planFile) ? { overnight: state.overnight } : {}),
       }
     })
     if (result && (result as any).archived === false && (result as any).ownerStop === false) {
@@ -1873,6 +1859,7 @@ export class ProjectService {
     const store = storePaths(this.dataDir, ref.slug)
     const { state } = await this.currentState(ref.slug)
     const openTasks = state.tasks.filter((t) => t.status !== "Done" && t.status !== "Canceled")
+    const pendingInitialCommits = allPendingInitialCommits(state)
     return {
       ok: true,
       readOnly: true,
@@ -1889,10 +1876,10 @@ export class ProjectService {
       forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => t.id),
       queued: state.tasks.filter((t) => t.status === "Queued").map((t) => t.id),
       dueWatches: await this.armedWatches(state),
-      pendingInitialCommits: allPendingInitialCommits(state),
-      pendingInitialCommit: state.pendingInitialCommit ?? null,
-      userPreferences: await this.readUserPreferences(),
-      gitError: state.gitError ?? null,
+      ...(pendingInitialCommits.length ? { pendingInitialCommits } : {}),
+      ...(state.pendingInitialCommit ? { pendingInitialCommit: state.pendingInitialCommit } : {}),
+      ...(await this.readUserPreferences().then((p) => (p.lines.length ? { userPreferences: p } : {}))),
+      ...(state.gitError ? { gitError: state.gitError } : {}),
     }
   }
 
@@ -2477,17 +2464,17 @@ export class ProjectService {
       const { state, store } = await this.currentState(slug)
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
-      let reportFile = await readText(this.reportPath(store, task.id))
-      const coordinatorNotesFile = path.join(store.internal, `${task.id}-coordinator.md`)
-      const coordinatorNotes = await readText(coordinatorNotesFile)
+      const reportFile = await readText(this.reportPath(store, task.id))
+      const coordinatorNotes = await readText(path.join(store.internal, `${task.id}-coordinator.md`))
+      const display = taskDisplay(task)
+      if (reportFile) {
+        if (!display.worker) display.report = reportFile
+        else if (!display.worker.report && !display.worker.pending?.report) display.worker.report = reportFile
+      }
       return {
         ok: true,
-        project: projectBrief(state),
-        task: taskDisplay(task),
-        reportFile: reportFile ?? null,
-        coordinatorNotesFile: toPosix(coordinatorNotesFile),
-        coordinatorNotes: coordinatorNotes ?? null,
-        worker: taskWorkerSummary(task),
+        task: display,
+        ...(coordinatorNotes ? { coordinatorNotes } : {}),
       }
     }
     if (action === "create") return this.createTasks(caller, slug, args)
@@ -2549,7 +2536,7 @@ export class ProjectService {
       }
       if (created.length === 0) return { ok: false, error: "No task title was provided." }
       await this.writeProjectDocs(store, state)
-      return { ok: true, created: created.map(taskDisplay), project: projectSummary(state) }
+      return { ok: true, created: created.map(taskBrief) }
     })
   }
 
@@ -3202,14 +3189,20 @@ export class ProjectService {
         worker: taskWorkerSummary(task),
         checkout,
         branch,
-        form,
         ...(runtime !== "opencode" ? { runtime } : {}),
         attempt: token,
-        workerName,
-        previousStatus,
         replaced: opts.replacement,
-        gitIdentity: idRes.identity ?? null,
-        secretsLeftUntracked: idRes.secrets ?? [],
+        ...(idRes.identity
+          ? {
+              gitIdentity: {
+                name: idRes.identity.name,
+                email: idRes.identity.email,
+                ...(idRes.identity.setName ? { setName: true } : {}),
+                ...(idRes.identity.setEmail ? { setEmail: true } : {}),
+              },
+            }
+          : {}),
+        ...(idRes.secrets?.length ? { secretsLeftUntracked: idRes.secrets } : {}),
       }
     })
   }
@@ -3588,12 +3581,11 @@ export class ProjectService {
           replaced: true,
           taskId: task.id,
           worker: taskWorkerSummary(task),
-          task: taskDisplay(task),
+          task: steerTaskSummary(task),
           checkout: task.checkout ?? task.repo,
           token,
           redirects: 0,
           kind,
-          message,
           model: replacementModel,
           ...(replacementRuntime !== "opencode" ? { runtime: replacementRuntime } : {}),
         }
@@ -3686,15 +3678,13 @@ export class ProjectService {
           replaced: false,
           taskId: task.id,
           worker: taskWorkerSummary(task),
-          task: taskDisplay(task),
+          task: steerTaskSummary(task),
           checkout: task.checkout ?? task.repo,
           token,
           redirects: nextRedirects,
           kind,
-          message,
           supersededDeleted: sup.deleted,
-          supersededLine: sup.line,
-          reportArchived: archived.moved,
+          ...(sup.line ? { supersededLine: sup.line } : {}),
           ...(workerRuntime !== "opencode" ? { runtime: workerRuntime } : {}),
         }
       } catch (err: any) {
