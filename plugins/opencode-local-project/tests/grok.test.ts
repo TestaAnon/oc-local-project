@@ -809,4 +809,35 @@ describe("grok-cli worker runtime", () => {
     await waitFor(() => t.ctx.synthetics.length === 1, "finished wake")
     expect(t.ctx.synthetics[0].text).toContain("finished")
   })
+
+  test("a rate-limited Grok route falls back to the next scheduled model", async () => {
+    const t = await setup("grokroutefallback")
+    const routed = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_routing",
+      workerRouting: [{ days: "daily", chain: ["grok/grok-4.7#high", "opencode-go/muse-ember-1.1#high"] }],
+    })
+    expect(routed.ok).toBe(true)
+    const spawn = await t.service.workerAction(t.caller, {
+      slug: t.slug,
+      action: "spawn",
+      taskId: t.taskId,
+      goal: "Do the thing [FAKE_PROMPT_ERROR:Rate limited] and finish.",
+    })
+    expect(spawn.ok).toBe(true)
+    expect(spawn.worker.model).toEqual({ providerID: "grok", id: "grok-4.7", variant: "high" })
+    const fallback = await waitForWorker(
+      t.store,
+      t.taskId,
+      (w) => w.model?.id === "muse-ember-1.1" && w.status === "running",
+      "route fallback worker",
+    )
+    expect(fallback.worker.runtime).toBeUndefined()
+    expect(fallback.worker.routeIndex).toBe(1)
+    expect(t.ctx.synthetics.length).toBe(0)
+    expect(t.ctx.created.length).toBe(1)
+    expect(t.ctx.created[0].input.model).toEqual({ providerID: "opencode-go", id: "muse-ember-1.1", variant: "high" })
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("quota/rate-limit")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Handoff: checkout HEAD")
+  })
 })

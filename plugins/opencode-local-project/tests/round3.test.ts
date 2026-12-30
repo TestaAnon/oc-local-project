@@ -2,7 +2,7 @@ import { describe, expect, test, afterAll } from "bun:test"
 import fsp from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { ProjectService, type Caller } from "../service"
+import { ProjectService, workerRouteMatches, type Caller } from "../service"
 import { nextCronAfter } from "../schedule"
 
 class FakeCtx {
@@ -1585,9 +1585,20 @@ describe("round 3 audit fixes and features", () => {
     await cmd(sp.checkout, ["commit", "-m", `${taskId}: add task`])
     await finish(t.service, t.ctx, t.slug, taskId, "none", "done")
     await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId, status: "For Review" })
-    const merged = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId, baseBranch: "main", markDone: true })
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "set_verify", command: 'node -e "console.log(\'verify ok\')"' })
+    const merged = await t.service.prAction(t.caller, {
+      slug: t.slug,
+      action: "merge_local",
+      taskId,
+      baseBranch: "main",
+      markDone: true,
+      verify: true,
+    })
     expect(merged.ok).toBe(true)
     expect(merged.done).toBe(true)
+    expect(merged.verify.ok).toBe(true)
+    expect(merged.verify.status).toBe("pass")
+    expect(merged.verify.lines.join("\n")).toContain("verify ok")
     const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(state.tasks[0].status).toBe("Done")
     expect(state.tasks[0].mergedAt).toBeTruthy()
@@ -1606,5 +1617,109 @@ describe("round 3 audit fixes and features", () => {
     const cleared = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_preamble", text: "" })
     expect(cleared.ok).toBe(true)
     expect(cleared.goalPreamble).toBeNull()
+  })
+
+  test("worker routing windows select a route and quota stops fall through to the next model", async () => {
+    expect(workerRouteMatches({ days: "Mon-Fri", start: "08:00", end: "19:00", tz: "UTC", chain: ["a/b"] }, Date.UTC(2026, 11, 30, 12, 0))).toBe(true)
+    expect(workerRouteMatches({ days: "Mon-Fri", start: "08:00", end: "19:00", tz: "UTC", chain: ["a/b"] }, Date.UTC(2026, 11, 30, 20, 0))).toBe(false)
+    expect(workerRouteMatches({ days: "Mon-Fri", start: "19:00", end: "08:00", tz: "UTC", chain: ["a/b"] }, Date.UTC(2026, 11, 30, 2, 0))).toBe(true)
+    expect(workerRouteMatches({ days: "Mon-Fri", start: "08:00", end: "19:00", tz: "UTC", chain: ["a/b"] }, Date.UTC(2026, 11, 30, 2, 0))).toBe(false)
+    const t = await setup("routing")
+    const taskId = `${t.prefix}-1`
+    const set = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_worker_routing",
+      workerRouting: [{ days: "daily", chain: ["opencode-go/primary-one#high", "opencode-go/fallback-two#low"] }],
+    })
+    expect(set.ok).toBe(true)
+    expect(set.workerRouting[0].chain).toEqual(["opencode-go/primary-one#high", "opencode-go/fallback-two#low"])
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    expect(spawn.ok).toBe(true)
+    expect(spawn.worker.model).toEqual({ providerID: "opencode-go", id: "primary-one", variant: "high" })
+    expect(spawn.worker.route).toEqual({ index: 0, chain: ["opencode-go/primary-one#high", "opencode-go/fallback-two#low"] })
+    const sid = spawn.worker.sessionID
+    const sf = path.join(t.store, "state.json")
+    const ageWorker = async () => {
+      const s = JSON.parse(await fsp.readFile(sf, "utf8"))
+      s.tasks[0].worker.runningSince = Date.now() - 20_000
+      await fsp.writeFile(sf, JSON.stringify(s, null, 2))
+    }
+    await ageWorker()
+    t.ctx.contexts.set(sid, [{ type: "idle", error: { type: "provider.rate_limit", message: "Rate limited" } }])
+    const fallback = await t.service.onIdle(sid)
+    expect((fallback as any).autoFallback).toBe(true)
+    expect(t.ctx.synthetics.length).toBe(0)
+    expect(t.ctx.created.length).toBe(2)
+    expect(t.ctx.created[1].input.model).toEqual({ providerID: "opencode-go", id: "fallback-two", variant: "low" })
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("fallback-two")
+    expect(t.ctx.prompts[t.ctx.prompts.length - 1].text).toContain("Handoff: checkout HEAD")
+    let state = JSON.parse(await fsp.readFile(sf, "utf8"))
+    expect(state.tasks[0].worker.model).toEqual({ providerID: "opencode-go", id: "fallback-two", variant: "low" })
+    expect(state.tasks[0].worker.routeIndex).toBe(1)
+    expect(state.tasks[0].worker.status).toBe("running")
+
+    // The last route has no next fallback, so the quota stop wakes the coordinator with triage facts.
+    const sid2 = state.tasks[0].worker.sessionID
+    await ageWorker()
+    t.ctx.contexts.set(sid2, [{ type: "idle", error: { type: "provider.rate_limit", message: "Rate limited" } }])
+    const finalStop = await t.service.onIdle(sid2)
+    expect(finalStop.handled).toBe(true)
+    expect(t.ctx.synthetics.length).toBe(1)
+    expect(t.ctx.synthetics[0].text).toContain("Rate limited")
+    expect(t.ctx.synthetics[0].text).toContain("Checkout: HEAD")
+  })
+
+  test("project verify command reports pass, known flakes, and failures", async () => {
+    const t = await setup("verifyhook")
+    const setToo = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_verify", command: "echo verify-me" })
+    expect(setToo.ok).toBe(true)
+    const set = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_verify",
+      command: 'node -e "console.log(\'== 3/3 tests passed\')"',
+    })
+    expect(set.ok).toBe(true)
+    const pass = await t.service.prAction(t.caller, { slug: t.slug, action: "verify" })
+    expect(pass.ok).toBe(true)
+    expect(pass.status).toBe("pass")
+    expect(pass.lines.join("\n")).toContain("3/3 tests passed")
+
+    const setFail = await t.service.projectAction(t.caller, {
+      slug: t.slug,
+      action: "set_verify",
+      command: 'node -e "console.log(\'FAIL tests/run_tests.gd :: GRA-30 boss counter pill min-gap\'); console.log(\'== 2 passed, 1 failed\'); process.exit(1)"',
+    })
+    expect(setFail.ok).toBe(true)
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "set_known_flakes", knownFlakes: ["GRA-30"] })
+    const flake = await t.service.prAction(t.caller, { slug: t.slug, action: "verify" })
+    expect(flake.ok).toBe(true)
+    expect(flake.status).toBe("pass-with-known-flake")
+    expect(flake.flakes).toContain("GRA-30")
+    await t.service.projectAction(t.caller, { slug: t.slug, action: "set_known_flakes", knownFlakes: ["OTHER"] })
+    const fail = await t.service.prAction(t.caller, { slug: t.slug, action: "verify" })
+    expect(fail.ok).toBe(false)
+    expect(fail.status).toBe("fail")
+  })
+
+  test("autoStart queued task spawns when its joined task reaches Done", async () => {
+    const t = await setup("autostart", { tasks: [{ title: "First", goal: "g", doneBar: "d" }] })
+    const task1 = `${t.prefix}-1`
+    const created = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "create",
+      tasks: [{ title: "Second", goal: "g2", doneBar: "d2", joins: [task1], autoStart: true }],
+    })
+    const task2 = created.created[0].id
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: task1 })
+    expect(spawn.ok).toBe(true)
+    await finish(t.service, t.ctx, t.slug, task1, "none", "done")
+    const done = await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId: task1, status: "Done" })
+    expect(done.ok).toBe(true)
+    expect(done.autoStarted?.[0]?.taskId).toBe(task2)
+    expect(done.autoStarted?.[0]?.ok).toBe(true)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    const second = state.tasks.find((x: any) => x.id === task2)
+    expect(second.status).toBe("In Progress")
+    expect(second.worker?.status).toBe("running")
   })
 })

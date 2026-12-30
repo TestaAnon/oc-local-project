@@ -75,6 +75,7 @@ import {
   type TaskStatus,
   type WatchRecord,
   type WorkerRecord,
+  type WorkerRoute,
   type WorkerRuntime,
   bindingNamesStore,
   bindingPath,
@@ -356,6 +357,145 @@ function isTransientSessionError(text: string): boolean {
   return /step interrupted|aborted|econnreset|connection (?:reset|closed)|fetch failed|timed out|temporarily unavailable|overloaded|try again/i.test(value)
 }
 
+function isQuotaError(text: string): boolean {
+  const value = String(text ?? "").trim()
+  if (!value) return false
+  return /freelimit|rate.?limit|quota|too many requests|\b429\b|usage limit|limit reached|credits? (?:exhausted|exceeded)|resource_exhausted|out of credits/i.test(value)
+}
+
+const ROUTE_DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+function routeDayIndex(token: string): number | null {
+  const t = String(token ?? "").trim().toLowerCase().slice(0, 3)
+  const i = ROUTE_DAY_NAMES.indexOf(t)
+  return i >= 0 ? i : null
+}
+
+export function parseWorkerRouteDays(raw?: string | string[] | null): Set<number> | null {
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) return new Set([0, 1, 2, 3, 4, 5, 6])
+  const tokens = (Array.isArray(raw) ? raw : [raw]).flatMap((x) => String(x).split(","))
+  const out = new Set<number>()
+  for (const rawToken of tokens) {
+    const token = String(rawToken).trim().toLowerCase()
+    if (!token) continue
+    if (["daily", "*", "all", "every"].includes(token)) {
+      for (let i = 0; i < 7; i++) out.add(i)
+      continue
+    }
+    const range = token.split(/\s*-\s*/)
+    if (range.length === 2) {
+      const a = routeDayIndex(range[0])
+      const b = routeDayIndex(range[1])
+      if (a === null || b === null) return null
+      let i = a
+      for (let guard = 0; guard < 7; guard++) {
+        out.add(i)
+        if (i === b) break
+        i = (i + 1) % 7
+      }
+      continue
+    }
+    const one = routeDayIndex(token)
+    if (one === null) return null
+    out.add(one)
+  }
+  return out.size ? out : null
+}
+
+export function parseRouteClock(raw: any): number | null {
+  if (typeof raw !== "string") return null
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim())
+  if (!m) return null
+  const h = Number(m[1])
+  const min = Number(m[2])
+  if (h < 0 || h > 23 || min < 0 || min > 59) return null
+  return h * 60 + min
+}
+
+export function isValidRouteTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz })
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function runShellCommand(command: string, cwd: string, timeoutMs = 600_000) {
+  if (process.platform === "win32") {
+    return run("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], { cwd, timeoutMs })
+  }
+  return run("/bin/sh", ["-c", command], { cwd, timeoutMs })
+}
+
+function verifyFailureLines(output: string): string[] {
+  return String(output ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => {
+      if (!l) return false
+      if (/^\s*==/.test(l)) return false
+      if (/^\s*(?:tests?|test suites?|total|summary)\s*:?\s*\d+/i.test(l)) return false
+      if (/^\s*\d+\s+(?:passed|failed|tests?|failures?)\b/i.test(l)) return false
+      if (/\b\d+\s+passed\b/i.test(l) && /\b\d+\s+failed\b/i.test(l)) return false
+      return /\bFAIL\b|\bFAILED\b|AssertionError|\bERROR\b|\bFATAL\b|✗|(?:\b[1-9]\d*\s+failed\b)/i.test(l)
+    })
+}
+
+function verifyEvidenceLines(output: string, max = 12): string[] {
+  const lines = String(output ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const key = lines.filter((l) => /\bFAIL\b|\bFAILED\b|AssertionError|\bERROR\b|\bFATAL\b|✗|passed|failed|\bOK\b|\d+\s*\/\s*\d+|exit|done|success/i.test(l))
+  const picked = [...new Set(key)].slice(-max)
+  if (picked.length) return picked.map((l) => l.slice(0, 240))
+  return lines.slice(-6).map((l) => l.slice(0, 240))
+}
+
+export function workerRouteMatches(route: WorkerRoute, now = Date.now()): boolean {
+  if (!route || !Array.isArray(route.chain) || route.chain.length === 0) return false
+  const days = parseWorkerRouteDays(route.days)
+  if (!days) return false
+  let weekday = 0
+  let minutes = 0
+  if (route.tz) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: route.tz,
+        weekday: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(new Date(now))
+      const map: Record<string, string> = {}
+      for (const p of parts) map[p.type] = p.value
+      const d = routeDayIndex(map.weekday ?? "")
+      if (d === null) return false
+      weekday = d
+      minutes = Number(map.hour) * 60 + Number(map.minute)
+    } catch {
+      return false
+    }
+  } else {
+    const dt = new Date(now)
+    weekday = dt.getDay()
+    minutes = dt.getHours() * 60 + dt.getMinutes()
+  }
+  const hasStart = route.start !== undefined && route.start !== null && String(route.start).trim() !== ""
+  const hasEnd = route.end !== undefined && route.end !== null && String(route.end).trim() !== ""
+  if (!hasStart && !hasEnd) return days.has(weekday)
+  if (!hasStart || !hasEnd) return false
+  const start = parseRouteClock(route.start)
+  const end = parseRouteClock(route.end)
+  if (start === null || end === null) return false
+  if (start === end) return days.has(weekday)
+  if (start < end) return days.has(weekday) && minutes >= start && minutes < end
+  if (minutes >= start) return days.has(weekday)
+  if (minutes < end) return days.has((weekday + 6) % 7)
+  return false
+}
+
 interface AutoResumePlan {
   taskId: string
   token: number
@@ -364,6 +504,29 @@ interface AutoResumePlan {
   prompt: string
   reason: "background" | "transient"
   model: { providerID: string; id: string; variant?: string } | null
+}
+
+interface RouteFallbackPlan {
+  taskId: string
+  attempt: number
+  nextIndex: number
+  nextModel: string
+  routeChain: string[]
+  reason: string
+  ownerSessionID: string | null
+  coordinatorSessionID: string | null
+  location: string
+}
+
+interface VerifyResult {
+  ok: boolean
+  status: "pass" | "fail" | "pass-with-known-flake"
+  exitCode: number | null
+  seconds: number
+  timedOut?: boolean
+  lines: string[]
+  flakes?: string[]
+  error?: string
 }
 
 function truncateTail(text: string, max: number): string {
@@ -420,6 +583,7 @@ function taskDigest(task: TaskRecord, reportText: string | null): any {
   if (task.ownerQuestion) out.ownerQuestion = task.ownerQuestion
   if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
   if (task.mergeCheck) out.mergeCheck = task.mergeCheck
+  if (task.autoStart) out.autoStart = true
   if (w) {
     out.worker = {
       name: w.name,
@@ -441,7 +605,7 @@ function taskDigest(task: TaskRecord, reportText: string | null): any {
   }
   out.doneLine = w?.pending?.line || w?.handledLine || null
   const report = reportText ?? w?.pending?.report ?? w?.report ?? ""
-  if (report) out.reportPreview = truncateTail(report, 500)
+  if (report) out.reportPreview = wakeReportPreview(report, 500)
   out.reportPath = `internal/${task.id}.md`
   out.nextAction = nextActionHint(task)
   return out
@@ -458,6 +622,7 @@ function taskLight(task: TaskRecord): any {
   if (task.branch) out.branch = task.branch
   if (task.mergeCheck) out.mergeCheck = task.mergeCheck
   if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
+  if (task.autoStart) out.autoStart = true
   if (task.mergedAt) {
     out.mergedAt = task.mergedAt
     out.mergeCommit = task.mergeCommit ?? null
@@ -550,7 +715,7 @@ function wakeReportPreview(text: string | null | undefined, max: number): string
   return truncate(fallback || raw.replace(/\s+/g, " "), max)
 }
 
-function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRecord, doneLine: string | null): string {
+function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRecord, doneLine: string | null, triage = ""): string {
   const reportPath = `internal/${task.id}.md`
   const wake = "oc_lp_project attach wake:true"
   const previewMax = Math.max(50, Math.min(1000, Number(state.wakePreviewChars) || 250))
@@ -582,6 +747,7 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
     `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
     `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
     `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
+    (triage ? `${triage}\n` : "") +
     `${reportHeader}\n${preview}\n\n` +
     (repeated ? `A repeated no-done-line stop suggests oc_lp_worker action "replace" with a fresh concise session.\n` : "") +
     (task.stoppedByOwner
@@ -898,6 +1064,89 @@ export class ProjectService {
       reason,
       model: workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null,
     }
+  }
+
+  private planRouteFallback(
+    task: TaskRecord,
+    worker: WorkerRecord,
+    state: ProjectState,
+    doneLine: string | null,
+    errorText: string,
+  ): RouteFallbackPlan | null {
+    if (doneLine || !errorText || !isQuotaError(errorText)) return null
+    const chain = worker.routeChain
+    if (!Array.isArray(chain) || chain.length < 2) return null
+    const nextIndex = (worker.routeIndex ?? 0) + 1
+    if (nextIndex >= chain.length) return null
+    return {
+      taskId: task.id,
+      attempt: worker.attempt,
+      nextIndex,
+      nextModel: chain[nextIndex],
+      routeChain: chain,
+      reason: errorText.slice(0, 180),
+      ownerSessionID: worker.ownerSessionID ?? null,
+      coordinatorSessionID: state.coordinatorSessionID ?? null,
+      location: state.workspace,
+    }
+  }
+
+  private async executeRouteFallback(slug: string, plan: RouteFallbackPlan): Promise<ToolResult> {
+    const caller: Caller = { sessionID: plan.ownerSessionID || plan.coordinatorSessionID || "", location: plan.location }
+    const message = `The previous worker route stopped with a quota/rate-limit error (${plan.reason}). Continue the same task on the next fallback route (${plan.nextModel}).`
+    let res: ToolResult
+    try {
+      res = await this.steerWorkerInner(caller, slug, {
+        slug,
+        taskId: plan.taskId,
+        kind: "corrective",
+        replace: true,
+        model: plan.nextModel,
+        message,
+        routeChain: plan.routeChain,
+        routeIndex: plan.nextIndex,
+      })
+    } catch (err: any) {
+      res = { ok: false, error: String(err?.message ?? err) }
+    }
+    if (res.ok) return { ...res, autoFallback: true, routeIndex: plan.nextIndex }
+    await this.withProject(slug, async (state, store) => {
+      const task = this.taskById(state, plan.taskId)
+      const worker = task?.worker
+      if (task && worker && worker.status === "stopped") {
+        worker.notifyPending = { attempts: 0, nextAt: Date.now() }
+        task.updatedAt = Date.now()
+        await this.writeProjectDocs(store, state)
+      }
+    }).catch(() => {})
+    await this.retryPendingNotifications().catch(() => {})
+    return { ok: false, handled: true, error: `route fallback failed: ${String(res.error ?? "unknown error")}`, autoFallback: false }
+  }
+
+  private async worktreeTriage(task: TaskRecord): Promise<string> {
+    if (task.form !== "worktree") return ""
+    const checkout = task.checkout || task.repo
+    const head = (await headSha(checkout).catch(() => null))?.slice(0, 12)
+    if (!head) return ""
+    const st = await statusPorcelain(checkout).catch(() => ({ ok: false, paths: [] as string[] } as any))
+    const dirty = st.ok ? st.paths.length : 0
+    const branch = task.branch || taskBranchName(task.id)
+    const base = task.sharedBranch || (await currentBranch(task.repo).catch(() => null))
+    let ahead = 0
+    if (base && branch) {
+      const r = await git(task.repo, ["rev-list", "--count", `${base}..${branch}`], { timeoutMs: 15_000 })
+      if (r.ok) ahead = Number(r.stdout.trim()) || 0
+    }
+    return `Checkout: HEAD ${head}; dirty files ${dirty}; ${ahead} commit(s) ahead of ${base ?? "base"}.`
+  }
+
+  private async buildReplacementHandoff(task: TaskRecord, worker: WorkerRecord, checkout: string): Promise<string> {
+    const head = (await headSha(checkout).catch(() => null))?.slice(0, 12) ?? "unknown"
+    const st = await statusPorcelain(checkout).catch(() => ({ ok: false, paths: [] as string[] } as any))
+    const dirty = st.ok ? st.paths.length : 0
+    const sample = st.ok ? st.paths.slice(0, 5).join(", ") : ""
+    const reason = worker.stoppedReason ? ` (${worker.stoppedReason.slice(0, 120)})` : ""
+    return `Handoff: checkout HEAD ${head}; dirty files ${dirty}${sample ? ` (${sample})` : ""}; previous attempt ${worker.attempt} ended ${worker.status}${reason}.`
   }
 
   private async failAutoResume(slug: string, taskId: string, sessionID: string, attempt: number, error: string): Promise<void> {
@@ -1582,8 +1831,11 @@ export class ProjectService {
     if (action === "write_bindings") return this.writeBindingsAction(caller, args ?? {})
     if (action === "set_worker_model") return this.setWorkerModel(caller, args ?? {})
     if (action === "set_worker_runtime") return this.setWorkerRuntime(caller, args ?? {})
+    if (action === "set_worker_routing") return this.setWorkerRouting(caller, args ?? {})
     if (action === "set_wake_preview") return this.setWakePreview(caller, args ?? {})
     if (action === "set_preamble") return this.setGoalPreamble(caller, args ?? {})
+    if (action === "set_verify") return this.setVerifyCommand(caller, args ?? {})
+    if (action === "set_known_flakes") return this.setKnownFlakes(caller, args ?? {})
     if (action === "add_decision") {
       const ref = await this.resolveProjectRef(args?.slug, caller)
       return this.addDecision(caller, ref.slug, args ?? {})
@@ -2846,6 +3098,7 @@ export class ProjectService {
           ...(taskRuntime ? { runtime: taskRuntime } : {}),
           pr: normalizePr(data.pr),
           shipPr: Boolean(data.shipPr),
+          ...(data.autoStart ? { autoStart: true } : {}),
           parentId: data.parentId ?? null,
           goalId: data.goalId ? String(data.goalId) : null,
           joins: Array.isArray(data.joins) ? data.joins.map(String) : [],
@@ -2889,7 +3142,7 @@ export class ProjectService {
           patch.tag = patch.tags
         }
       }
-      const allowedPatch = ["title", "goal", "doneBar", "constraints", "goalAppend", "doneBarAppend", "form", "repo", "runtime", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
+      const allowedPatch = ["title", "goal", "doneBar", "constraints", "goalAppend", "doneBarAppend", "form", "repo", "runtime", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags", "autoStart"]
       const unknown = Object.keys(patch).filter((k) => !allowedPatch.includes(k) && patch[k] !== undefined)
       if (unknown.length > 0) {
         return {
@@ -2938,6 +3191,7 @@ export class ProjectService {
       if (typeof patch.shipPr === "boolean") task.shipPr = patch.shipPr
       if (patch.doc !== undefined) task.doc = textField(patch.doc)
       if (Array.isArray(patch.joins)) task.joins = patch.joins.map(String)
+      if (typeof patch.autoStart === "boolean") task.autoStart = patch.autoStart || undefined
       if (patch.tag !== undefined) task.tag = patch.tag === null || String(patch.tag).trim() === "" ? null : String(patch.tag).trim().toLowerCase()
       if (patch.parentId !== undefined) task.parentId = patch.parentId ? String(patch.parentId) : null
       if (patch.goalId !== undefined) task.goalId = patch.goalId ? String(patch.goalId) : null
@@ -3069,6 +3323,10 @@ export class ProjectService {
       }
     }
     if (warnings.length && result?.ok) result.warnings = warnings
+    if (result?.ok && status === "Done") {
+      const autoStarted = await this.autoStartEligible(caller, slug)
+      if (autoStarted.length) (result as any).autoStarted = autoStarted
+    }
     return result
   }
 
@@ -3203,6 +3461,29 @@ export class ProjectService {
     throw new Error(`Unknown worker action '${action}'.`)
   }
 
+  private async autoStartEligible(caller: Caller, slug: string): Promise<any[]> {
+    let state: ProjectState
+    try {
+      ;({ state } = await this.currentState(slug))
+    } catch {
+      return []
+    }
+    const done = new Set(state.tasks.filter((t) => t.status === "Done").map((t) => t.id))
+    const eligible = state.tasks.filter(
+      (t) => t.status === "Queued" && t.autoStart === true && Array.isArray(t.joins) && t.joins.length > 0 && t.joins.every((id) => done.has(id)),
+    )
+    const out: any[] = []
+    for (const task of eligible.slice(0, 5)) {
+      const res: any = await this.spawnWorker(caller, slug, { slug, taskId: task.id }, { replacement: false })
+      out.push(
+        res?.ok
+          ? { taskId: task.id, ok: true, worker: res.worker?.name ?? null }
+          : { taskId: task.id, ok: false, error: String(res?.error ?? "spawn failed") },
+      )
+    }
+    return out
+  }
+
   private async pauseWorker(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     const taskId = String(args.taskId ?? "")
     return this.withProject(slug, async (state, store) => {
@@ -3320,10 +3601,14 @@ export class ProjectService {
           return { ok: false, error: explicitRuntime === "grok-cli" ? this.invalidGrokModelError(args.model) : this.invalidModelError(args.model) }
         }
       }
-      const projectModel = this.resolveProjectWorkerModel(state, task)
+      const tagModel = this.resolveTagWorkerModel(state, task)
+      const defaultModel = state.workerModel ? this.parseModelAny(state.workerModel) : null
+      const scheduledRoute = !requestedModel && !explicitRuntime && !tagModel ? this.matchWorkerRoute(state, Date.now()) : null
+      const projectModel = tagModel ?? scheduledRoute?.models[0] ?? defaultModel
+      const scheduledChain = scheduledRoute ? scheduledRoute.chain : null
       const agent = String(args.agent || "oc-local-project-worker")
       // Explicit runtime overrides auto-routing. Otherwise a resolved Grok model uses grok-cli and any other model uses opencode;
-      // tag/project model settings still win according to the normal model precedence.
+      // tag mapping > matching workerRouting window > project default wins according to the normal model precedence.
       let runtime: WorkerRuntime
       let effectiveModel: { providerID: string; id: string; variant?: string } | null
       const candidateModel = requestedModel ?? projectModel
@@ -3549,6 +3834,7 @@ export class ProjectService {
         ...(runtime !== "opencode" ? { runtime } : {}),
         ...(runtime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
         model: effectiveModel ?? null,
+        ...(scheduledChain ? { routeChain: scheduledChain, routeIndex: 0 } : {}),
         attempt: token,
         redirects: opts.replacement ? 0 : oldWorker?.redirects ?? 0,
         status: "starting",
@@ -3664,7 +3950,7 @@ export class ProjectService {
     return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`
   }
 
-  private resolveProjectWorkerModel(
+  private resolveTagWorkerModel(
     state: ProjectState,
     task: TaskRecord,
   ): { providerID: string; id: string; variant?: string } | null {
@@ -3673,8 +3959,90 @@ export class ProjectService {
       const mapped = this.parseModel(state.workerModels[tag])
       if (mapped) return mapped
     }
-    if (state.workerModel) return this.parseModel(state.workerModel)
     return null
+  }
+
+  private resolveProjectWorkerModel(
+    state: ProjectState,
+    task: TaskRecord,
+  ): { providerID: string; id: string; variant?: string } | null {
+    return this.resolveTagWorkerModel(state, task) ?? (state.workerModel ? this.parseModel(state.workerModel) : null)
+  }
+
+  private matchWorkerRoute(
+    state: ProjectState,
+    now = Date.now(),
+  ): { routeIndex: number; models: { providerID: string; id: string; variant?: string }[]; chain: string[] } | null {
+    const routes = state.workerRouting
+    if (!Array.isArray(routes)) return null
+    for (let routeIndex = 0; routeIndex < routes.length; routeIndex++) {
+      const route = routes[routeIndex]
+      if (!workerRouteMatches(route, now)) continue
+      const models: { providerID: string; id: string; variant?: string }[] = []
+      for (const item of route.chain ?? []) {
+        const parsed = this.parseModelAny(item)
+        if (parsed) models.push(parsed)
+      }
+      if (models.length) return { routeIndex, models, chain: models.map((m) => this.formatModel(m)) }
+    }
+    return null
+  }
+
+  private async setWorkerRouting(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing worker routing." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing worker routing." }
+      if (args.workerRouting === undefined) {
+        return { ok: true, workerRouting: state.workerRouting ?? [] }
+      }
+      const raw = args.workerRouting
+      if (raw === null || (Array.isArray(raw) && raw.length === 0)) {
+        state.workerRouting = undefined
+        await this.writeProjectDocs(store, state)
+        return { ok: true, workerRouting: [], message: "Worker routing schedule cleared." }
+      }
+      if (!Array.isArray(raw)) return { ok: false, error: "workerRouting must be an array of routes {days?, start?, end?, tz?, chain}." }
+      const routes: WorkerRoute[] = []
+      for (let i = 0; i < raw.length; i++) {
+        const item = raw[i]
+        if (!item || typeof item !== "object") return { ok: false, error: `workerRouting[${i}] must be an object.` }
+        if (!Array.isArray(item.chain) || item.chain.length === 0) {
+          return { ok: false, error: `workerRouting[${i}].chain must be a non-empty array of models.` }
+        }
+        const chain: string[] = []
+        for (const entry of item.chain) {
+          const parsed = this.parseModelAny(entry)
+          if (!parsed) return { ok: false, error: `workerRouting[${i}] has an invalid model '${String(entry)}'.` }
+          chain.push(this.formatModel(parsed))
+        }
+        const days = item.days
+        if (days !== undefined && parseWorkerRouteDays(days) === null) {
+          return { ok: false, error: `workerRouting[${i}].days is invalid; use day names/ranges like "Mon-Fri" or ["Sat","Sun"].` }
+        }
+        const hasStart = item.start !== undefined && item.start !== null && String(item.start).trim() !== ""
+        const hasEnd = item.end !== undefined && item.end !== null && String(item.end).trim() !== ""
+        if (hasStart !== hasEnd) return { ok: false, error: `workerRouting[${i}] needs both start and end, or neither.` }
+        if (hasStart && (parseRouteClock(item.start) === null || parseRouteClock(item.end) === null)) {
+          return { ok: false, error: `workerRouting[${i}] start/end must be HH:MM.` }
+        }
+        let tz: string | undefined
+        if (item.tz !== undefined && item.tz !== null && String(item.tz).trim() !== "") {
+          tz = String(item.tz).trim()
+          if (!isValidRouteTimeZone(tz)) return { ok: false, error: `workerRouting[${i}].tz '${tz}' is not a valid IANA time zone.` }
+        }
+        routes.push({
+          ...(days !== undefined ? { days } : {}),
+          ...(hasStart ? { start: String(item.start).trim(), end: String(item.end).trim() } : {}),
+          ...(tz ? { tz } : {}),
+          chain,
+        })
+      }
+      state.workerRouting = routes
+      await this.writeProjectDocs(store, state)
+      return { ok: true, workerRouting: routes, message: `Worker routing set: ${routes.length} route(s).` }
+    })
   }
 
   private async setWorkerModel(caller: Caller, args: any): Promise<ToolResult> {
@@ -3773,6 +4141,95 @@ export class ProjectService {
     })
   }
 
+  private async setVerifyCommand(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing the verify command." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing the verify command." }
+      const raw = textField(args.command ?? args.text ?? "").trim()
+      state.verifyCommand = raw || undefined
+      await this.writeProjectDocs(store, state)
+      return {
+        ok: true,
+        verifyCommand: state.verifyCommand ?? null,
+        message: raw ? `Project verify command set (${raw.length} chars); used by oc_lp_pr verify and merge_local verify:true.` : "Project verify command cleared.",
+      }
+    })
+  }
+
+  private async setKnownFlakes(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing known flakes." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing known flakes." }
+      if (args.knownFlakes === undefined) return { ok: true, knownFlakes: state.knownFlakes ?? [] }
+      if (!Array.isArray(args.knownFlakes)) return { ok: false, error: "knownFlakes must be an array of test-name substrings." }
+      const list = [...new Set(args.knownFlakes.map((x: any) => String(x).trim()).filter(Boolean))]
+      state.knownFlakes = list.length ? list : undefined
+      await this.writeProjectDocs(store, state)
+      return { ok: true, knownFlakes: list, message: list.length ? `Known flakes set: ${list.join(", ")}.` : "Known flakes cleared." }
+    })
+  }
+
+  private async runProjectVerify(state: ProjectState, repo: string): Promise<VerifyResult> {
+    const command = String(state.verifyCommand ?? "").trim()
+    if (!command) {
+      return { ok: false, status: "fail", exitCode: null, seconds: 0, lines: [], error: "No project verify command is set. Use oc_lp_project action set_verify." }
+    }
+    const started = Date.now()
+    let r: any
+    try {
+      r = await runShellCommand(command, repo, 600_000)
+    } catch (err: any) {
+      return { ok: false, status: "fail", exitCode: null, seconds: Number(((Date.now() - started) / 1000).toFixed(1)), lines: [], error: String(err?.message ?? err).slice(0, 240) }
+    }
+    const output = [r.stdout, r.stderr].filter(Boolean).join("\n")
+    const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
+    const exitCode = typeof r.exitCode === "number" ? r.exitCode : r.ok ? 0 : Number.isFinite(Number(r.code)) ? Number(r.code) : null
+    const lines = verifyEvidenceLines(output)
+    if (r.timedOut) return { ok: false, status: "fail", exitCode, seconds, timedOut: true, lines, error: "verify command timed out" }
+    if (r.ok || exitCode === 0) return { ok: true, status: "pass", exitCode: 0, seconds, lines }
+    const failureLines = verifyFailureLines(output)
+    const allow = (state.knownFlakes ?? []).map((s) => String(s).trim()).filter(Boolean)
+    const matched: string[] = []
+    const unallowed: string[] = []
+    for (const line of failureLines) {
+      const hit = allow.find((a) => line.includes(a))
+      if (hit) {
+        if (!matched.includes(hit)) matched.push(hit)
+      } else {
+        unallowed.push(line)
+      }
+    }
+    if (allow.length && failureLines.length > 0 && unallowed.length === 0 && matched.length > 0) {
+      return { ok: true, status: "pass-with-known-flake", exitCode, seconds, lines: lines.length ? lines : matched, flakes: matched }
+    }
+    return {
+      ok: false,
+      status: "fail",
+      exitCode,
+      seconds,
+      lines: lines.length ? lines : output.trim() ? [output.trim().slice(-240)] : [],
+      ...(r.error ? { error: String(r.error).slice(0, 200) } : {}),
+    }
+  }
+
+  private async verifyActionUnlocked(caller: Caller, slug: string, args: any): Promise<ToolResult> {
+    const { state } = await this.currentState(slug)
+    let repo = state.workspace
+    let taskId: string | undefined
+    if (args?.taskId !== undefined && String(args.taskId).trim()) {
+      const task = this.taskById(state, String(args.taskId))
+      if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
+      taskId = task.id
+      repo = task.checkout || task.repo
+    }
+    const result = await this.runProjectVerify(state, repo)
+    return { ...result, ...(taskId ? { taskId } : {}), repo: toPosix(repo) }
+  }
+
   private async steerWorker(caller: Caller, slug: string, args: any): Promise<ToolResult> {
     return this.withTaskOp(slug, String(args?.taskId ?? "_"), () => this.steerWorkerInner(caller, slug, args))
   }
@@ -3839,7 +4296,7 @@ export class ProjectService {
             ? `\n\nParent task merged. Retarget this child branch to base branch \`${retargetBase}\`: run \`git fetch ${retargetRemote} "${retargetBase}"\`, merge \`FETCH_HEAD\` into your branch (resolve conflicts on your branch), rerun the checks, push${task.pr?.number ? `, and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : task.shipPr ? `, and open the pull request against base branch \`${retargetBase}\`` : ""}. Work in your existing checkout; do not create another worktree.`
             : `\n\nParent task was merged locally. Retarget this child branch to base branch \`${retargetBase}\`: merge the local base branch \`${retargetBase}\` into your branch (for example \`git merge ${retargetBase}\`), resolve conflicts on your branch, rerun the checks, and commit${task.pr?.number ? `; push and update the pull request base with \`gh pr edit ${task.pr.number} --base "${retargetBase}"\`` : task.shipPr ? `, then open the pull request against base branch \`${retargetBase}\`` : ""}. Work in your existing checkout; do not create another worktree.`
           : ""
-      const promptMessage = message + retargetNote
+      let promptMessage = message + retargetNote
 
       if (shouldReplace) {
         // Archive the old report before interrupting the old worker, so an archive failure leaves both state and worker untouched.
@@ -3856,7 +4313,18 @@ export class ProjectService {
         } catch {}
         const checkout = task.checkout || task.repo
         const doneFile = this.doneFilePath(state.workspace, task.id)
-        const projectModel = this.resolveProjectWorkerModel(state, task)
+        const tagModel = this.resolveTagWorkerModel(state, task)
+        const defaultModel = state.workerModel ? this.parseModelAny(state.workerModel) : null
+        const scheduledRoute = !modelOverride && !explicitRuntime && !tagModel ? this.matchWorkerRoute(state, Date.now()) : null
+        const projectModel = tagModel ?? scheduledRoute?.models[0] ?? defaultModel
+        const replaceRouteChain =
+          Array.isArray(args.routeChain) && args.routeChain.length
+            ? args.routeChain.map((m: any) => String(m))
+            : scheduledRoute
+              ? scheduledRoute.chain
+              : null
+        const replaceRouteIndex = typeof args.routeIndex === "number" ? args.routeIndex : 0
+        promptMessage = `${promptMessage}\n\n${await this.buildReplacementHandoff(task, worker, checkout)}`
         let replacementRuntime: WorkerRuntime
         let replacementModel: { providerID: string; id: string; variant?: string } | null
         if (explicitRuntime) {
@@ -3929,6 +4397,7 @@ export class ProjectService {
           ...(replacementRuntime !== "opencode" ? { runtime: replacementRuntime } : {}),
           ...(replacementRuntime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
           model: replacementModel,
+          ...(replaceRouteChain ? { routeChain: replaceRouteChain, routeIndex: replaceRouteIndex } : {}),
           attempt: token,
           redirects: 0,
           status: "starting",
@@ -4417,6 +4886,7 @@ export class ProjectService {
     const ref = await this.resolveProjectRef(args?.slug, caller)
     if (action === "sync") return this.syncPr(caller, ref.slug, args ?? {})
     if (action === "merge" || action === "merge_local") return this.mergePr(caller, ref.slug, args ?? {})
+    if (action === "verify") return this.verifyActionUnlocked(caller, ref.slug, args ?? {})
     throw new Error(`Unknown PR action '${action}'.`)
   }
 
@@ -5277,11 +5747,12 @@ export class ProjectService {
   }
 
   private async mergeLocal(caller: Caller, slug: string, args: any): Promise<ToolResult> {
-    return this.withProject(slug, async (state, store) => {
+    const raw = await this.withProject(slug, async (state, store) => {
       if (state.archived) return { ok: false, merged: false, error: "The project is archived." }
       if (state.ownerStop) return { ok: false, merged: false, error: "The project is stopped. Continue it before merging." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, merged: false, error: `Task '${args.taskId}' was not found.` }
+      const verifyConfig = args.verify && state.verifyCommand?.trim() ? { command: state.verifyCommand.trim(), flakes: state.knownFlakes ?? [] } : null
       const now = Date.now()
       const applyMarkDone = async (): Promise<Record<string, any>> => {
         if (!args.markDone) return {}
@@ -5329,6 +5800,7 @@ export class ProjectService {
           childrenMarkedForRetarget: [],
           message: `Task ${task.id} was already recorded as merged.`,
           ...doneInfo,
+          ...(verifyConfig ? { verifyContext: { ...verifyConfig, repo: task.form === "shared" ? task.checkout || task.repo : task.repo } } : {}),
         }
       }
       if (task.status !== "For Review") {
@@ -5361,6 +5833,7 @@ export class ProjectService {
           childrenMarkedForRetarget: children,
           next: children.length ? "Child tasks will get local retarget instructions on their next steer." : undefined,
           ...doneInfo,
+          ...(verifyConfig ? { verifyContext: { ...verifyConfig, repo: sharedRepo } } : {}),
         }
       }
       const repo = task.repo
@@ -5470,10 +5943,41 @@ export class ProjectService {
           ...untrackedWarning,
           childrenMarkedForRetarget: children,
           ...doneInfo,
+          ...(verifyConfig
+            ? {
+                verifyContext: switchedBack
+                  ? { ...verifyConfig, repo: null, skipReason: `shared checkout switched back to ${current ?? "detached HEAD"}; check out ${baseBranch} and run oc_lp_pr verify` }
+                  : { ...verifyConfig, repo },
+              }
+            : {}),
           ...(args.verbose ? { output: (merge.stdout || merge.stderr || "").trim() } : {}),
         }
       })
     })
+    if (!raw || typeof raw !== "object") return raw as ToolResult
+    const { verifyContext, ...result } = raw as any
+    let out: any = result
+    if (result.ok && result.merged && args.verify) {
+      if (!verifyContext) {
+        out = {
+          ...out,
+          verify: { ok: false, status: "fail", exitCode: null, seconds: 0, lines: [], error: "No project verify command is set. Use oc_lp_project action set_verify." },
+        }
+      } else if (!verifyContext.repo) {
+        out = {
+          ...out,
+          verify: { ok: false, status: "fail", exitCode: null, seconds: 0, lines: [], error: verifyContext.skipReason || "verify could not run in the shared checkout" },
+        }
+      } else {
+        const verify = await this.runProjectVerify({ verifyCommand: verifyContext.command, knownFlakes: verifyContext.flakes } as ProjectState, verifyContext.repo)
+        out = { ...out, verify }
+      }
+    }
+    if (result.ok && result.merged && args.markDone) {
+      const autoStarted = await this.autoStartEligible(caller, slug)
+      if (autoStarted.length) out = { ...out, autoStarted }
+    }
+    return out
   }
 
   private async mergePrUnlocked(caller: Caller, slug: string, args: any): Promise<ToolResult> {
@@ -6100,6 +6604,7 @@ export class ProjectService {
     if (phase1.done) {
       const result = phase1.result as any
       if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      if (result?.quotaFallback) return this.executeRouteFallback(slug, result.quotaFallback)
       return phase1.result
     }
 
@@ -6156,6 +6661,14 @@ export class ProjectService {
       }
       recordWorkerCompletion(task, worker, doneLine, sessionError, now)
       task.mergeCheck = worker.status === "finished" && isCommitHashLine(doneLine) ? await this.completionMergeCheck(task) : undefined
+      const quotaPlan = this.planRouteFallback(task, worker, state, doneLine, sessionError)
+      if (quotaPlan) {
+        worker.notifyPending = null
+        task.updatedAt = now
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: false, quotaFallback: quotaPlan } }
+      }
+      const triage = worker.status === "stopped" && !doneLine ? await this.worktreeTriage(task) : ""
       // Lease the direct delivery for 30 seconds; retryPendingNotifications delivers it if this call crashes or fails.
       const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
@@ -6167,7 +6680,7 @@ export class ProjectService {
         workerStatus: worker.status,
         doneLine: doneLine ?? null,
         awaitingOwner: Boolean(task.awaitingOwner),
-        text: workerWakeText(state, task, worker, doneLine),
+        text: workerWakeText(state, task, worker, doneLine, triage),
         description: "oc-local-project worker result",
         claimNextAt,
         coordinatorSessionID: state.coordinatorSessionID ?? null,
@@ -6192,6 +6705,7 @@ export class ProjectService {
     if (phase2.done) {
       const result = phase2.result as any
       if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      if (result?.quotaFallback) return this.executeRouteFallback(slug, result.quotaFallback)
       return phase2.result
     }
 
@@ -6311,6 +6825,14 @@ export class ProjectService {
       }
       recordWorkerCompletion(task, worker, doneLine, sessionError, now)
       task.mergeCheck = worker.status === "finished" && isCommitHashLine(doneLine) ? await this.completionMergeCheck(task) : undefined
+      const quotaPlan = this.planRouteFallback(task, worker, state, doneLine, sessionError)
+      if (quotaPlan) {
+        worker.notifyPending = null
+        task.updatedAt = now
+        await this.writeProjectDocs(store, state)
+        return { done: true as const, result: { ok: true, handled: false, quotaFallback: quotaPlan } }
+      }
+      const triage = worker.status === "stopped" && !doneLine ? await this.worktreeTriage(task) : ""
       const claimNextAt = now + 150_000
       worker.notifyPending = { attempts: 0, nextAt: claimNextAt }
       task.updatedAt = now
@@ -6321,7 +6843,7 @@ export class ProjectService {
         workerStatus: worker.status,
         doneLine: doneLine ?? null,
         awaitingOwner: Boolean(task.awaitingOwner),
-        text: workerWakeText(state, task, worker, doneLine),
+        text: workerWakeText(state, task, worker, doneLine, triage),
         description: "oc-local-project worker result",
         claimNextAt,
         coordinatorSessionID: state.coordinatorSessionID ?? null,
@@ -6331,6 +6853,7 @@ export class ProjectService {
     if (phase.done) {
       const result = phase.result as any
       if (result?.autoResume) return this.executeAutoResume(slug, sessionID, result.autoResume)
+      if (result?.quotaFallback) return this.executeRouteFallback(slug, result.quotaFallback)
       return phase.result
     }
     return this.deliverWorkerWake(slug, phase.taskId, sessionID, attempt, phase.claimNextAt, phase)

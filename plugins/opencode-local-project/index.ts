@@ -79,6 +79,11 @@ const properties: Record<string, any> = {
   doneBarAppend: str(),
   markDone: bool(),
   wakePreviewChars: num(),
+  workerRouting: { type: "array" },
+  command: str(),
+  knownFlakes: arr(),
+  verify: bool(),
+  autoStart: bool(),
 }
 
 function inputSchema(names: string[]) {
@@ -275,17 +280,17 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), set_worker_runtime (runtime: opencode|grok-cli), set_wake_preview (wakePreviewChars 50-1000), set_preamble (text; prepended to every new worker kickoff goal; empty clears), add_decision (text). Details: oc-local-project skill.",
+          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), set_worker_runtime (runtime: opencode|grok-cli), set_worker_routing (workerRouting: [{days?, start?, end?, tz?, chain}]; omit to read, null/[] clears; matching route chain beats project default after tag mapping), set_verify (command; project verify command), set_known_flakes (knownFlakes: string[]), set_wake_preview (wakePreviewChars 50-1000), set_preamble (text; prepended to every new worker kickoff goal; empty clears), add_decision (text). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "runtime", "model", "tag", "text", "decision", "wakePreviewChars"]),
+        input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "runtime", "model", "tag", "text", "decision", "wakePreviewChars", "workerRouting", "command", "knownFlakes"]),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
       })
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update project tasks. Actions: list, get (taskId, full? or light?: digest by default; full:true adds goal/doneBar/constraints/full report/notes; light:true returns id/status/worker/joins/mergeCheck only), create (tasks batch: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, form, repo, pr, shipPr, parentId}] in one call), update (taskId, patch; runtime opencode|grok-cli; goalAppend/doneBarAppend append text instead of replacing), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
+          "Inspect and update project tasks. Actions: list, get (taskId, full? or light?: digest by default; full:true adds goal/doneBar/constraints/full report/notes; light:true returns id/status/worker/joins/mergeCheck only), create (tasks batch: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, form, repo, pr, shipPr, parentId, autoStart}] in one call; autoStart spawns a Queued task automatically when all joins are Done), update (taskId, patch; runtime opencode|grok-cli; goalAppend/doneBarAppend append text instead of replacing; autoStart), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds", "full", "light", "goalAppend", "doneBarAppend"]),
+        input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds", "full", "light", "goalAppend", "doneBarAppend", "autoStart"]),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
       })
       editor.add({
@@ -307,9 +312,9 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_pr",
         description:
-          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?, verbose?, markDone?) merges a non-PR worktree branch into the shared checkout and returns a short diff summary (verbose adds full merge output; markDone:true sets Done after success). Details: oc-local-project skill.",
+          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?, verbose?, markDone?, verify?) merges a non-PR worktree branch into the shared checkout and returns a short diff summary (verbose adds full merge output; markDone:true sets Done after success; verify:true runs the project verify command and returns compact evidence); verify (taskId?; runs the project verify command in the task checkout or shared checkout and returns compact evidence). Details: oc-local-project skill.",
         options: { permission: "oc_lp" },
-        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch", "verbose", "markDone"]),
+        input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch", "verbose", "markDone", "verify"]),
         execute: wrap((caller, args) => service.prAction(caller, args)),
       })
       editor.add({

@@ -57,6 +57,8 @@ export interface WorkerRecord {
   completedAt?: number
   transientResumes?: number
   backgroundResumes?: number
+  routeChain?: string[]
+  routeIndex?: number
   lastNotifyError?: string
   notifyPending?: { attempts: number; nextAt: number; lastError?: string } | null
 }
@@ -104,6 +106,7 @@ export interface TaskRecord {
   stoppedByOwner?: boolean
   untrackedFiles?: string[]
   mergeCheck?: { baseBranch: string; behind: number; conflict: boolean; conflictFiles?: string[] }
+  autoStart?: boolean
   conflictHead?: string | null
   conflictRedirects?: number
   issueHead?: string | null
@@ -178,6 +181,14 @@ export interface ReportWatch {
 
 export type WatchRecord = PrWatch | SubscriptionWatch | ReportWatch
 
+export interface WorkerRoute {
+  days?: string | string[]
+  start?: string
+  end?: string
+  tz?: string
+  chain: string[]
+}
+
 export interface ProjectState {
   version: 1
   slug: string
@@ -195,6 +206,9 @@ export interface ProjectState {
   workerRuntime?: WorkerRuntime | null
   workerModel?: string | null
   workerModels?: Record<string, string>
+  workerRouting?: WorkerRoute[]
+  verifyCommand?: string | null
+  knownFlakes?: string[]
   wakePreviewChars?: number
   goalPreamble?: string | null
   tasks: TaskRecord[]
@@ -652,6 +666,7 @@ export function taskBrief(task: TaskRecord, options: { includeNullBlocker?: bool
   if (task.stoppedByOwner) out.stoppedByOwner = true
   if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
   if (task.mergeCheck) out.mergeCheck = task.mergeCheck
+  if (task.autoStart) out.autoStart = true
   if (task.retargetPending) out.retargetPending = true
   if (task.worker) {
     const w = task.worker
@@ -678,6 +693,7 @@ export function workerDisplay(w: WorkerRecord | null | undefined): any {
     ...(w.ownerSessionID ? { ownerSessionID: w.ownerSessionID } : {}),
     ...(w.runtime && w.runtime !== "opencode" ? { runtime: w.runtime } : {}),
     ...(w.model ? { model: w.model } : {}),
+    ...(w.routeChain?.length ? { route: { index: w.routeIndex ?? 0, chain: w.routeChain } } : {}),
     attempt: w.attempt,
     redirects: w.redirects,
     status: w.status,
@@ -722,6 +738,7 @@ export function taskDisplay(task: TaskRecord): any {
   if (task.stoppedByOwner) out.stoppedByOwner = true
   if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
   if (task.mergeCheck) out.mergeCheck = task.mergeCheck
+  if (task.autoStart) out.autoStart = true
   if (task.retargetPending) out.retargetPending = true
   if (task.retargetBaseRef) out.retargetBaseRef = task.retargetBaseRef
   if (task.remainingBranches?.length) out.remainingBranches = task.remainingBranches
