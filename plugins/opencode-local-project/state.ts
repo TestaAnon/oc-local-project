@@ -195,6 +195,8 @@ export interface ProjectState {
   workerRuntime?: WorkerRuntime | null
   workerModel?: string | null
   workerModels?: Record<string, string>
+  wakePreviewChars?: number
+  goalPreamble?: string | null
   tasks: TaskRecord[]
   watches: WatchRecord[]
   decisions?: { at: number; text: string }[]
@@ -626,6 +628,7 @@ export function projectBrief(state: ProjectState): any {
     ...(state.workerRuntime && state.workerRuntime !== "opencode" ? { workerRuntime: state.workerRuntime } : {}),
     ...(state.workerModel ? { workerModel: state.workerModel } : {}),
     ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
+    ...(state.wakePreviewChars ? { wakePreviewChars: state.wakePreviewChars } : {}),
   }
 }
 
@@ -741,6 +744,7 @@ export function projectSummary(state: ProjectState): any {
     ...(state.workerRuntime && state.workerRuntime !== "opencode" ? { workerRuntime: state.workerRuntime } : {}),
     ...(state.workerModel ? { workerModel: state.workerModel } : {}),
     ...(state.workerModels && Object.keys(state.workerModels).length ? { workerModels: state.workerModels } : {}),
+    ...(state.wakePreviewChars ? { wakePreviewChars: state.wakePreviewChars } : {}),
     inProgress: state.tasks.filter((t) => t.status === "In Progress").map((t) => ({ id: t.id, title: t.title, worker: t.worker?.name ?? null, status: t.worker?.status ?? null })),
     forReview: state.tasks.filter((t) => t.status === "For Review").map((t) => ({ id: t.id, title: t.title })),
     queued: state.tasks.filter((t) => t.status === "Queued").map((t) => ({ id: t.id, title: t.title })),

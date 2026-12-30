@@ -406,6 +406,9 @@ function taskDigest(task: TaskRecord, reportText: string | null): any {
   const w = task.worker
   const out: any = { id: task.id, title: task.title, status: task.status }
   if (task.form !== "worktree") out.form = task.form
+  if (task.goalId) out.goalId = task.goalId
+  if (task.parentId) out.parentId = task.parentId
+  if (task.joins?.length) out.joins = task.joins
   if (task.tag) out.tag = task.tag
   if (task.runtime && task.runtime !== "opencode") out.runtime = task.runtime
   if (task.branch) out.branch = task.branch
@@ -441,6 +444,38 @@ function taskDigest(task: TaskRecord, reportText: string | null): any {
   if (report) out.reportPreview = truncateTail(report, 500)
   out.reportPath = `internal/${task.id}.md`
   out.nextAction = nextActionHint(task)
+  return out
+}
+
+function taskLight(task: TaskRecord): any {
+  const out: any = { id: task.id, title: task.title, status: task.status }
+  if (task.form !== "worktree") out.form = task.form
+  if (task.tag) out.tag = task.tag
+  if (task.goalId) out.goalId = task.goalId
+  if (task.parentId) out.parentId = task.parentId
+  if (task.joins?.length) out.joins = task.joins
+  if (task.runtime && task.runtime !== "opencode") out.runtime = task.runtime
+  if (task.branch) out.branch = task.branch
+  if (task.mergeCheck) out.mergeCheck = task.mergeCheck
+  if (task.untrackedFiles?.length) out.untrackedFiles = task.untrackedFiles.slice(0, 20)
+  if (task.mergedAt) {
+    out.mergedAt = task.mergedAt
+    out.mergeCommit = task.mergeCommit ?? null
+  }
+  if (task.awaitingOwner) out.awaitingOwner = true
+  if (task.ownerQuestion) out.ownerQuestion = task.ownerQuestion
+  const w = task.worker
+  out.worker = w
+    ? {
+        name: w.name,
+        ...(w.runtime && w.runtime !== "opencode" ? { runtime: w.runtime } : {}),
+        model: w.model ?? null,
+        attempt: w.attempt,
+        redirects: w.redirects,
+        status: w.status,
+        ...(w.stoppedReason ? { stoppedReason: w.stoppedReason } : {}),
+      }
+    : null
   return out
 }
 
@@ -491,15 +526,41 @@ function looksLikeStubReport(text: string | null | undefined): boolean {
   return !t || t.length < 500 || !t.includes("\n")
 }
 
+function wakeReportPreview(text: string | null | undefined, max: number): string {
+  const raw = String(text ?? "").trim()
+  if (!raw) return "(no report text)"
+  const lines = raw.split(/\r?\n/).map((l) => l.trim())
+  const isBoilerplate = (line: string): boolean =>
+    /^done:\s/i.test(line) || /^(?:checkout(?:\s+edited)?|worktree|branch|task id|done file|report)\s*[:=]/i.test(line)
+  const summaryIdx = lines.findIndex((l) => /^(?:#{1,6}\s*)?(?:coordinator\s+)?summary\s*[:\-]/i.test(l))
+  if (summaryIdx >= 0) {
+    const collected = [lines[summaryIdx]]
+    for (let i = summaryIdx + 1; i < lines.length; i++) {
+      if (!lines[i]) break
+      collected.push(lines[i])
+    }
+    return truncate(collected.join(" ").replace(/\s+/g, " ").trim(), max)
+  }
+  const paragraphs = raw.split(/\r?\n\s*\r?\n/).map((p) => p.trim()).filter(Boolean)
+  for (const p of paragraphs) {
+    const kept = p.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !isBoilerplate(l))
+    if (kept.length) return truncate(kept.join(" ").replace(/\s+/g, " "), max)
+  }
+  const fallback = lines.filter((l) => l && !isBoilerplate(l)).join(" ").replace(/\s+/g, " ")
+  return truncate(fallback || raw.replace(/\s+/g, " "), max)
+}
+
 function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRecord, doneLine: string | null): string {
   const reportPath = `internal/${task.id}.md`
-  const wake = `oc_lp_project({ "action": "attach", "slug": "${state.slug}", "wake": true })`
+  const wake = "oc_lp_project attach wake:true"
+  const previewMax = Math.max(50, Math.min(1000, Number(state.wakePreviewChars) || 250))
+  const preview = wakeReportPreview(worker.report, previewMax)
   if (worker.status === "finished") {
     return (
       `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
       (task.mergeCheck ? `${mergeCheckText(task.mergeCheck)}\n` : "") +
-      `Report (first 500 chars; full: ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
+      `Report (preview; full: ${reportPath}):\n${preview}\n\n` +
       `Call ${wake} and follow the skill. Verify checks before For Review; if short, steer with the details.`
     )
   }
@@ -508,23 +569,23 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
       `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped with an owner question.\n` +
       `Done line: ${doneLine}\n` +
       `Question: ${task.ownerQuestion}\n` +
-      `Report (first 500 chars; full: ${reportPath}):\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
-      `Call ${wake} and ask the owner; don't steer or replace until they answer.`
+      `Report (preview; full: ${reportPath}):\n${preview}\n\n` +
+      `Call ${wake} and ask the owner; don't steer or replace until the owner answers.`
     )
   }
   const stub = !doneLine && looksLikeStubReport(worker.report)
   const reportHeader = stub
     ? "Report (last message — no report written):"
-    : `Report (first 500 chars; full: ${reportPath}):`
+    : `Report (preview; full: ${reportPath}):`
   const repeated = !doneLine && (task.noDoneStops ?? 0) >= 2
   return (
     `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
     `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
     `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
-    `${reportHeader}\n${truncate(worker.report || "(no report text)", 500)}\n\n` +
+    `${reportHeader}\n${preview}\n\n` +
     (repeated ? `A repeated no-done-line stop suggests oc_lp_worker action "replace" with a fresh concise session.\n` : "") +
     (task.stoppedByOwner
-      ? `Call ${wake}, then oc_lp_project action "stop" to pause cleanly; tell the owner it is stopped and send no steer until they say continue.`
+      ? `Call ${wake}, then oc_lp_project action "stop" to pause cleanly; tell the owner it is stopped and send no steer until the owner says continue.`
       : `Call ${wake} and follow the skill to fix or report this stop.`)
   )
 }
@@ -1521,6 +1582,8 @@ export class ProjectService {
     if (action === "write_bindings") return this.writeBindingsAction(caller, args ?? {})
     if (action === "set_worker_model") return this.setWorkerModel(caller, args ?? {})
     if (action === "set_worker_runtime") return this.setWorkerRuntime(caller, args ?? {})
+    if (action === "set_wake_preview") return this.setWakePreview(caller, args ?? {})
+    if (action === "set_preamble") return this.setGoalPreamble(caller, args ?? {})
     if (action === "add_decision") {
       const ref = await this.resolveProjectRef(args?.slug, caller)
       return this.addDecision(caller, ref.slug, args ?? {})
@@ -2725,6 +2788,7 @@ export class ProjectService {
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, error: `Task '${args.taskId}' was not found.` }
       const reportFile = await readText(this.reportPath(store, task.id))
+      if (args.light && !args.full) return { ok: true, task: taskLight(task) }
       if (!args.full) return { ok: true, task: taskDigest(task, reportFile) }
       const coordinatorNotes = await readText(path.join(store.internal, `${task.id}-coordinator.md`))
       const display = taskDisplay(task)
@@ -2825,7 +2889,7 @@ export class ProjectService {
           patch.tag = patch.tags
         }
       }
-      const allowedPatch = ["title", "goal", "doneBar", "constraints", "form", "repo", "runtime", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
+      const allowedPatch = ["title", "goal", "doneBar", "constraints", "goalAppend", "doneBarAppend", "form", "repo", "runtime", "pr", "shipPr", "doc", "joins", "parentId", "goalId", "tag", "tags"]
       const unknown = Object.keys(patch).filter((k) => !allowedPatch.includes(k) && patch[k] !== undefined)
       if (unknown.length > 0) {
         return {
@@ -2833,9 +2897,22 @@ export class ProjectService {
           error: `Unknown task patch field(s): ${unknown.join(", ")}. Supported fields: ${allowedPatch.filter((k) => k !== "tags").join(", ")} (tags may alias a single tag).`,
         }
       }
+      for (const key of ["goalAppend", "doneBarAppend"]) {
+        if (patch[key] !== undefined && !textField(patch[key]).trim()) {
+          return { ok: false, error: `${key} must be non-empty text.` }
+        }
+      }
       if (patch.title !== undefined && String(patch.title).trim()) task.title = String(patch.title).trim()
       if (patch.goal !== undefined) task.goal = textField(patch.goal)
       if (patch.doneBar !== undefined) task.doneBar = textField(patch.doneBar)
+      if (patch.goalAppend !== undefined) {
+        const addition = textField(patch.goalAppend).trim()
+        task.goal = task.goal?.trim() ? `${task.goal.trim()}\n\n${addition}` : addition
+      }
+      if (patch.doneBarAppend !== undefined) {
+        const addition = textField(patch.doneBarAppend).trim()
+        task.doneBar = task.doneBar?.trim() ? `${task.doneBar.trim()}\n${addition}` : addition
+      }
       if (patch.constraints !== undefined) task.constraints = textField(patch.constraints)
       if (patch.form === "shared" || patch.form === "worktree") task.form = patch.form
       if (typeof patch.repo === "string" && patch.repo.trim()) {
@@ -3115,7 +3192,13 @@ export class ProjectService {
     if (action === "replace") return this.steerWorker(caller, slug, { ...(args ?? {}), replace: true })
     if (action === "pause" || action === "stop") return this.pauseWorker(caller, slug, args ?? {})
     if (action === "result" || action === "get") {
-      return this.taskAction(caller, { action: "get", slug, taskId: args?.taskId })
+      return this.taskAction(caller, {
+        action: "get",
+        slug,
+        taskId: args?.taskId,
+        ...(args?.full ? { full: true } : {}),
+        ...(args?.light ? { light: true } : {}),
+      })
     }
     throw new Error(`Unknown worker action '${action}'.`)
   }
@@ -3647,6 +3730,45 @@ export class ProjectService {
         message: parsed.runtime
           ? `Project default worker runtime set to ${parsed.runtime}.`
           : "Project default worker runtime cleared (opencode).",
+      }
+    })
+  }
+
+  private async setWakePreview(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing wake preview settings." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing wake preview settings." }
+      const raw = args.wakePreviewChars
+      if (raw === undefined || raw === null || raw === "") {
+        state.wakePreviewChars = undefined
+        await this.writeProjectDocs(store, state)
+        return { ok: true, wakePreviewChars: null, message: "Wake preview length reset to 250 characters." }
+      }
+      const chars = Number(raw)
+      if (!Number.isFinite(chars) || chars < 50 || chars > 1000) {
+        return { ok: false, error: "wakePreviewChars must be a number between 50 and 1000." }
+      }
+      state.wakePreviewChars = Math.round(chars)
+      await this.writeProjectDocs(store, state)
+      return { ok: true, wakePreviewChars: state.wakePreviewChars, message: `Wake preview length set to ${state.wakePreviewChars} characters.` }
+    })
+  }
+
+  private async setGoalPreamble(caller: Caller, args: any): Promise<ToolResult> {
+    const ref = await this.resolveProjectRef(args.slug, caller)
+    const slug = ref.slug
+    return this.withProject(slug, async (state, store) => {
+      if (state.archived) return { ok: false, error: "The project is archived. Unarchive it before changing the goal preamble." }
+      if (state.ownerStop) return { ok: false, error: "The project is stopped. Continue it before changing the goal preamble." }
+      const raw = textField(args.text ?? args.preamble ?? "").trim()
+      state.goalPreamble = raw || undefined
+      await this.writeProjectDocs(store, state)
+      return {
+        ok: true,
+        goalPreamble: state.goalPreamble ?? null,
+        message: raw ? `Worker goal preamble set (${raw.length} chars); prepended to every new worker kickoff goal.` : "Worker goal preamble cleared.",
       }
     })
   }
@@ -5160,6 +5282,28 @@ export class ProjectService {
       if (state.ownerStop) return { ok: false, merged: false, error: "The project is stopped. Continue it before merging." }
       const task = this.taskById(state, String(args.taskId ?? ""))
       if (!task) return { ok: false, merged: false, error: `Task '${args.taskId}' was not found.` }
+      const now = Date.now()
+      const applyMarkDone = async (): Promise<Record<string, any>> => {
+        if (!args.markDone) return {}
+        if (task.status !== "Done") {
+          task.status = "Done"
+          task.awaitingOwner = false
+          task.ownerQuestion = null
+          task.archiveStopped = false
+          task.stoppedByOwner = false
+          task.checkoutBlocker = null
+          if (task.goalId && (task.joins ?? []).length > 0) {
+            state.completedJoins = [...new Set([...(state.completedJoins ?? []), task.goalId])]
+          }
+          for (const w of state.watches) {
+            if (isPrWatch(w) && w.taskId === task.id) {
+              w.active = false
+              ;(w as any).ended = true
+            }
+          }
+        }
+        return { done: true }
+      }
       if (task.pr?.number || task.pr?.url) {
         const label = task.pr.number ? `#${task.pr.number}` : task.pr.url
         return {
@@ -5169,6 +5313,11 @@ export class ProjectService {
         }
       }
       if (task.mergedAt) {
+        const doneInfo = await applyMarkDone()
+        if (doneInfo.done) {
+          task.updatedAt = now
+          await this.writeProjectDocs(store, state)
+        }
         return {
           ok: true,
           merged: true,
@@ -5179,6 +5328,7 @@ export class ProjectService {
           commit: task.mergeCommit ?? null,
           childrenMarkedForRetarget: [],
           message: `Task ${task.id} was already recorded as merged.`,
+          ...doneInfo,
         }
       }
       if (task.status !== "For Review") {
@@ -5188,7 +5338,6 @@ export class ProjectService {
       const untrackedWarning = untracked.length
         ? { untrackedFiles: untracked, warning: `Task ${task.id} checkout has untracked files not in this merge: ${untracked.join(", ")}` }
         : {}
-      const now = Date.now()
       const markChildren = (baseRef: string | null) => this.markChildrenForRetargetLocked(state, task, baseRef, null, now)
       if (task.form === "shared") {
         const sharedRepo = task.checkout || task.repo
@@ -5200,6 +5349,7 @@ export class ProjectService {
         task.mergeBaseBranch = task.sharedBranch || (await currentBranch(task.repo)) || null
         task.updatedAt = now
         const children = markChildren(task.mergeBaseBranch)
+        const doneInfo = await applyMarkDone()
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} shared-checkout work accepted as merged.`)
         return {
           ok: true,
@@ -5210,6 +5360,7 @@ export class ProjectService {
           commit,
           childrenMarkedForRetarget: children,
           next: children.length ? "Child tasks will get local retarget instructions on their next steer." : undefined,
+          ...doneInfo,
         }
       }
       const repo = task.repo
@@ -5302,6 +5453,7 @@ export class ProjectService {
           summary = (stat.stdout || stat.stderr || "").trim()
         }
         const children = markChildren(baseBranch)
+        const doneInfo = await applyMarkDone()
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} merged ${branch} into ${baseBranch} locally.`)
         return {
           ok: true,
@@ -5317,6 +5469,7 @@ export class ProjectService {
           ...(switchBackWarning ? { warnings: [switchBackWarning] } : {}),
           ...untrackedWarning,
           childrenMarkedForRetarget: children,
+          ...doneInfo,
           ...(args.verbose ? { output: (merge.stdout || merge.stderr || "").trim() } : {}),
         }
       })

@@ -62,7 +62,9 @@ export async function buildKickoff(input: {
   lines.push(task.doneBar?.trim() || "Complete the task and report what changed.")
   lines.push("")
   lines.push("Goal:")
-  lines.push((task.goal?.trim() || task.title).trim())
+  const goalBody = (task.goal?.trim() || task.title).trim()
+  const preamble = state.goalPreamble?.trim()
+  lines.push(preamble ? `${preamble}\n\n${goalBody}` : goalBody)
   if (task.constraints?.trim()) {
     lines.push("")
     lines.push("Constraints:")

@@ -1520,4 +1520,91 @@ describe("round 3 audit fixes and features", () => {
     const digest = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
     expect(digest.task.nextAction).toContain("untracked")
   })
+
+  test("task update appends goal and done bar server-side", async () => {
+    const t = await setup("appendpatch", { tasks: [{ title: "Append", goal: "Original goal", doneBar: "Original bar" }] })
+    const taskId = `${t.prefix}-1`
+    const res = await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "update",
+      taskId,
+      patch: { goalAppend: "Extra goal.", doneBarAppend: "Extra bar." },
+    })
+    expect(res.ok).toBe(true)
+    expect(res.task.goal).toBe("Original goal\n\nExtra goal.")
+    expect(res.task.doneBar).toBe("Original bar\nExtra bar.")
+    const empty = await t.service.taskAction(t.caller, { slug: t.slug, action: "update", taskId, patch: { goalAppend: "  " } })
+    expect(empty.ok).toBe(false)
+    expect(empty.error).toContain("goalAppend")
+  })
+
+  test("wake preview picks a summary line, hides boilerplate, and honors wakePreviewChars", async () => {
+    const t = await setup("wakepreview", { tasks: [{ title: "Preview", goal: "g", doneBar: "d" }] })
+    const taskId = `${t.prefix}-1`
+    const set = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_wake_preview", wakePreviewChars: 60 })
+    expect(set.ok).toBe(true)
+    expect(set.wakePreviewChars).toBe(60)
+    await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    const report = `done: 1 abc1234\nCheckout edited: C:/worktree\n\nSummary: Added the compact preview and verified it with tests.\nExtra detail that should be trimmed.`
+    await finish(t.service, t.ctx, t.slug, taskId, "none", report)
+    const wake = t.ctx.synthetics[t.ctx.synthetics.length - 1].text
+    expect(wake).toContain("Summary: Added the compact preview")
+    expect(wake).not.toContain("Checkout edited")
+    expect(wake).not.toContain("Extra detail that should be trimmed")
+    expect(wake).toContain("Report (preview; full: internal/")
+  })
+
+  test("light task get returns worker/joins/mergeCheck without the report digest", async () => {
+    const t = await setup("lightget", { tasks: [{ title: "Light", goal: "g", doneBar: "d" }] })
+    const taskId = `${t.prefix}-1`
+    await t.service.taskAction(t.caller, {
+      slug: t.slug,
+      action: "update",
+      taskId,
+      patch: { joins: ["OTHER-1"], goalId: "g1" },
+    })
+    const digest = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId })
+    expect(digest.task.joins).toEqual(["OTHER-1"])
+    expect(digest.task.goalId).toBe("g1")
+    expect(digest.task.reportPath).toContain(taskId)
+    const light = await t.service.taskAction(t.caller, { slug: t.slug, action: "get", taskId, light: true })
+    expect(light.task.id).toBe(taskId)
+    expect(light.task.joins).toEqual(["OTHER-1"])
+    expect(light.task.worker).toBeNull()
+    expect(light.task.reportPreview).toBeUndefined()
+    expect(light.task.reportPath).toBeUndefined()
+    expect(light.task.nextAction).toBeUndefined()
+  })
+
+  test("merge_local markDone accepts the task in the same call", async () => {
+    const t = await setup("mergemarkdone", { tasks: [{ title: "Mark done", goal: "g", doneBar: "d" }] })
+    const taskId = `${t.prefix}-1`
+    const sp = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    await fsp.writeFile(path.join(sp.checkout, "task.txt"), "work\n", "utf8")
+    await cmd(sp.checkout, ["add", "task.txt"])
+    await cmd(sp.checkout, ["commit", "-m", `${taskId}: add task`])
+    await finish(t.service, t.ctx, t.slug, taskId, "none", "done")
+    await t.service.taskAction(t.caller, { slug: t.slug, action: "set_status", taskId, status: "For Review" })
+    const merged = await t.service.prAction(t.caller, { slug: t.slug, action: "merge_local", taskId, baseBranch: "main", markDone: true })
+    expect(merged.ok).toBe(true)
+    expect(merged.done).toBe(true)
+    const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
+    expect(state.tasks[0].status).toBe("Done")
+    expect(state.tasks[0].mergedAt).toBeTruthy()
+  })
+
+  test("project goal preamble is prepended to new worker kickoffs", async () => {
+    const t = await setup("preamble", { tasks: [{ title: "Preamble", goal: "Task-specific goal.", doneBar: "d" }] })
+    const taskId = `${t.prefix}-1`
+    const set = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_preamble", text: "STANDING ART RULES.\nUse gothic woodcut." })
+    expect(set.ok).toBe(true)
+    expect(set.goalPreamble).toContain("STANDING ART RULES.")
+    const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
+    expect(spawn.ok).toBe(true)
+    const prompt = t.ctx.prompts[t.ctx.prompts.length - 1].text
+    expect(prompt).toContain("Goal:\nSTANDING ART RULES.\nUse gothic woodcut.\n\nTask-specific goal.")
+    const cleared = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_preamble", text: "" })
+    expect(cleared.ok).toBe(true)
+    expect(cleared.goalPreamble).toBeNull()
+  })
 })
