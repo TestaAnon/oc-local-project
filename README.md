@@ -40,6 +40,9 @@ skills/opencode-local-project/
   SKILL.md                 coordinator policy and tool usage
   README.md                installed-files and design notes
 agents/opencode-local-project.md          coordinator agent
+agents/oc-local-project*.md                hidden legacy aliases for sessions opened before the rename
+
+The hidden gents/oc-local-project.md and gents/oc-local-project-worker.md aliases keep coordinator/worker sessions created before v0.9.0 working after reload; new sessions use the opencode-local-project* agents.
 agents/opencode-local-project-worker.md   worker subagent
 commands/opencode-local-project.md        /opencode-local-project command
 ```
