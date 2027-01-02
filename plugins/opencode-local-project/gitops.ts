@@ -176,7 +176,7 @@ export async function ensureExclude(repo: string): Promise<{ ok: boolean; path?:
   await ensureDir(path.dirname(excludePath))
   const current = (await readText(excludePath)) ?? ""
   const lines = current.split(/\r?\n/).map((l) => l.trim())
-  const wanted = [".opencode/oc-local-project.md", ".opencode/worktrees/", ".opencode/local-project-done/"]
+  const wanted = [".opencode/opencode-local-project.md", ".opencode/worktrees/", ".opencode/local-project-done/"]
   const missing = wanted.filter((w) => !lines.includes(w))
   if (missing.length > 0) {
     const prefix = current.length > 0 && !current.endsWith("\n") ? "\n" : ""

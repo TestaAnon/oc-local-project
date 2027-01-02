@@ -2,12 +2,12 @@
 
 Local coordinator rules for **{{NAME}}**. Owner: the human in this session. Workspace: `{{WORKSPACE}}`. Store: `{{STORE}}`.
 
-The `oc-local-project` plugin owns `state.json`, task/worker records, timers, and generated `notes.md`/`handoff.md`. Use `oc_lp_*` tools; never hand-edit those files. Full workflows live in the `oc-local-project` skill.
+The `opencode-local-project` plugin owns `state.json`, task/worker records, timers, and generated `notes.md`/`handoff.md`. Use `oc_lp_*` tools; never hand-edit those files. Full workflows live in the `opencode-local-project` skill.
 
 ## Coordinator and workers
 
-- The owner's session coordinates; workers do product work in plugin-managed sessions (OpenCode by default, or Grok CLI when configured). The coordinator writes no product files.
-- Call `oc_lp_project` action `attach` at turn start (`wake: true` for an `oc-local-project wake:` notice). On an owner turn it records this session as coordinator.
+- The owner's session coordinates; workers do product work in plugin-managed sessions (OpenCode by default, or Grok Build CLI when configured). The coordinator writes no product files.
+- Call `oc_lp_project` action `attach` at turn start (`wake: true` for an `opencode-local-project wake:` notice). On an owner turn it records this session as coordinator.
 - Fix failed checks or incomplete work in the same turn with `oc_lp_worker` action `steer`; don't wait for the owner. An owner stop, pause, or finish-for-now sets `owner stop` until the owner says continue. Archived or stopped projects run no wake workflows.
 - One worker per workstream; follow-up to an existing task is a steer, not a spawn. Multi-workstream goals use one task per piece with the same `goalId` and non-empty `goal`, `doneBar`, and `constraints`.
 - Workers edit their checkout; the coordinator verifies. Before For Review, re-run claimed checks in its checkout, confirm commit subject/identity when files changed, read the artifact, and drive a visible surface when the done bar names one. A passing test, render check, or HTTP status isn't a visible-surface check; write what the screen showed to `internal/<TASK-ID>.md`.

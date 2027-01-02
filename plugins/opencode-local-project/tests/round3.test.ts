@@ -358,7 +358,7 @@ describe("round 3 audit fixes and features", () => {
     // Old binding names the pre-rename store directory.
     await fsp.mkdir(path.join(repo, ".opencode"), { recursive: true })
     await fsp.writeFile(
-      path.join(repo, ".opencode", "oc-local-project.md"),
+      path.join(repo, ".opencode", "opencode-local-project.md"),
       `# Local project coordinator\nThis workspace is bound to the local project **my project** (\`my project\`).\n\n- Store: \`${storeDir.replace(/\\/g, "/")}\`\n- Slug: \`my project\`\n`,
       "utf8",
     )
@@ -374,7 +374,7 @@ describe("round 3 audit fixes and features", () => {
     expect(state.tasks[0].worker.supersededLine).toBe("none")
     expect(state.decisions[0].text).toBe("chose the legacy path")
     expect(new Date(state.decisions[0].at).toISOString().slice(0, 10)).toBe("2026-01-02")
-    const binding = await fsp.readFile(path.join(repo, ".opencode", "oc-local-project.md"), "utf8")
+    const binding = await fsp.readFile(path.join(repo, ".opencode", "opencode-local-project.md"), "utf8")
     expect(binding).toContain("Store:")
     expect(binding).toContain("my-project")
     expect(binding).not.toContain("local-projects/my project")
@@ -394,7 +394,7 @@ describe("round 3 audit fixes and features", () => {
     expect(moved.relocation.ok).toBe(true)
     expect(moved.relocation.to).toBe(newWs.replace(/\\/g, "/"))
     expect(moved.project.workspace).toBe(newWs.replace(/\\/g, "/"))
-    expect(await fsp.stat(path.join(newWs, ".opencode", "oc-local-project.md")).then(() => true).catch(() => false)).toBe(true)
+    expect(await fsp.stat(path.join(newWs, ".opencode", "opencode-local-project.md")).then(() => true).catch(() => false)).toBe(true)
     expect(await fsp.stat(path.join(newWs, ".git")).then(() => true).catch(() => false)).toBe(true)
     const state = JSON.parse(await fsp.readFile(path.join(t.store, "state.json"), "utf8"))
     expect(state.workspace).toBe(newWs.replace(/\\/g, "/"))
@@ -692,7 +692,7 @@ describe("round 3 audit fixes and features", () => {
     const t = await setup("relocateguard")
     const taskId = `${t.prefix}-1`
     const sp = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId })
-    const binding = path.join(t.repo, ".opencode", "oc-local-project.md")
+    const binding = path.join(t.repo, ".opencode", "opencode-local-project.md")
     await fsp.writeFile(binding, "# opencode local project binding\n- store slug: someone-else\n", "utf8")
     const existing = await makeRepo("relocation-target", { "target.txt": "hi\n" })
     const first = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
@@ -707,7 +707,7 @@ describe("round 3 audit fixes and features", () => {
     const second = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
     expect(second.relocation.ok).toBe(true)
     expect(String(second.relocation.to).toLowerCase()).toBe(existing.replace(/\\/g, "/").toLowerCase())
-    expect((await fsp.readFile(path.join(existing, ".opencode", "oc-local-project.md"), "utf8")).length).toBeGreaterThan(0)
+    expect((await fsp.readFile(path.join(existing, ".opencode", "opencode-local-project.md"), "utf8")).length).toBeGreaterThan(0)
   })
 
   test("checkout blocker clears when the shared checkout leaves the task branch even if dirty files remain", async () => {
@@ -860,7 +860,7 @@ describe("round 3 audit fixes and features", () => {
     const archivedAttach = await t.service.projectAction(t.caller, { slug: t.slug, action: "attach", wake: false, newWorkspace: existing })
     expect(archivedAttach.archived).toBe(true)
     expect(archivedAttach.relocation).toBeUndefined()
-    await expect(fsp.stat(path.join(existing, ".opencode", "oc-local-project.md"))).rejects.toThrow()
+    await expect(fsp.stat(path.join(existing, ".opencode", "opencode-local-project.md"))).rejects.toThrow()
     // Unarchive with the old workspace missing reports the problem and does not resume the task.
     const unarchived = await t.service.projectAction(t.caller, { slug: t.slug, action: "unarchive" })
     expect(unarchived.ok).toBe(true)

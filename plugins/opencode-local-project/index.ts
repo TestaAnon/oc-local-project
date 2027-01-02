@@ -30,7 +30,7 @@ const properties: Record<string, any> = {
   workspace: str(),
   workerName: str(),
   agent: str(),
-  runtime: { enum: ["opencode", "grok-cli", "grok", null] },
+  runtime: { enum: ["opencode", "grok-build-cli", "grok-cli", "grok", null] },
   model: types("string", "object", "null"),
   pr: types("number", "string", "object", "null"),
   tasks: { type: "array", items: types("string", "object") },
@@ -108,7 +108,7 @@ export default Plugin.define({
             service.recordExecutionEvent(event)
           }
         } catch (err) {
-          if (!eventController.signal.aborted) console.error("[oc-local-project] event subscription error:", err)
+          if (!eventController.signal.aborted) console.error("[opencode-local-project] event subscription error:", err)
         }
       })()
     }
@@ -158,20 +158,20 @@ export default Plugin.define({
                 }
                 await service.fireTimer(w.slug, w.id, w.dueAt)
               } catch (err) {
-                console.error("[oc-local-project] timer error:", err)
+                console.error("[opencode-local-project] timer error:", err)
               }
               if (disposed) return
               try {
                 await syncTimers()
               } catch (err) {
-                console.error("[oc-local-project] timer resync error:", err)
+                console.error("[opencode-local-project] timer resync error:", err)
               }
             }, capped)
             timers.set(key, { dueAt: w.dueAt, handle })
           }
         } while (syncAgain && !disposed)
       } catch (err) {
-        console.error("[oc-local-project] timer sync error:", err)
+        console.error("[opencode-local-project] timer sync error:", err)
       } finally {
         syncBusy = false
         if (syncAgain && !disposed) {
@@ -190,14 +190,14 @@ export default Plugin.define({
       try {
         await service.retryPendingNotifications()
       } catch (err) {
-        console.error("[oc-local-project] notification retry error:", err)
+        console.error("[opencode-local-project] notification retry error:", err)
       }
       if (disposed) return
       // A missed session-idle hook self-heals by checking idle worker sessions on the sweep.
       try {
         await service.reconcileIdleWorkers()
       } catch (err) {
-        console.error("[oc-local-project] idle reconciliation error:", err)
+        console.error("[opencode-local-project] idle reconciliation error:", err)
       }
       if (disposed) return
       // Re-scan so watches added by another OpenCode location/window are picked up even when this instance
@@ -230,7 +230,7 @@ export default Plugin.define({
         }
       } catch (err: any) {
         const message = String(err?.message ?? err)
-        console.error("[oc-local-project] idle hook error:", err)
+        console.error("[opencode-local-project] idle hook error:", err)
         if (/timed out waiting for lock/i.test(message) && attempt < 8 && !disposed) {
           const prev = idleRetries.get(sid)
           if (prev?.timer) clearTimeout(prev.timer)
@@ -280,7 +280,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_project",
         description:
-          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), set_worker_runtime (runtime: opencode|grok-cli), set_worker_routing (workerRouting: [{days?, start?, end?, tz?, chain}]; omit to read, null/[] clears; matching route chain beats project default after tag mapping), set_verify (command; project verify command), set_known_flakes (knownFlakes: string[]), set_wake_preview (wakePreviewChars 50-1000), set_preamble (text; prepended to every new worker kickoff goal; empty clears), add_decision (text). Details: oc-local-project skill.",
+          "Manage local project stores and lifecycle. Actions: list (archived?), create (slug, workspace, tasks, gitName?, gitEmail?, initGit?), attach (slug?, wake?, newWorkspace?), status, import, archive, unarchive, stop, continue, add_workspace (path), remove_workspace (path), write_bindings, set_worker_model (model, tag?), set_worker_runtime (runtime: opencode|grok-build-cli), set_worker_routing (workerRouting: [{days?, start?, end?, tz?, chain}]; omit to read, null/[] clears; matching route chain beats project default after tag mapping), set_verify (command; project verify command), set_known_flakes (knownFlakes: string[]), set_wake_preview (wakePreviewChars 50-1000), set_preamble (text; prepended to every new worker kickoff goal; empty clears), add_decision (text). Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "archived", "workspace", "tasks", "gitName", "gitEmail", "initGit", "wake", "newWorkspace", "path", "runtime", "model", "tag", "text", "decision", "wakePreviewChars", "workerRouting", "command", "knownFlakes"]),
         execute: wrap((caller, args) => service.projectAction(caller, args)),
@@ -288,7 +288,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_task",
         description:
-          "Inspect and update project tasks. Actions: list, get (taskId, full? or light?: digest by default; full:true adds goal/doneBar/constraints/full report/notes; light:true returns id/status/worker/joins/mergeCheck only), create (tasks batch: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, form, repo, pr, shipPr, parentId, autoStart}] in one call; autoStart spawns a Queued task automatically when all joins are Done), update (taskId, patch; runtime opencode|grok-cli; goalAppend/doneBarAppend append text instead of replacing; autoStart), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: oc-local-project skill.",
+          "Inspect and update project tasks. Actions: list, get (taskId, full? or light?: digest by default; full:true adds goal/doneBar/constraints/full report/notes; light:true returns id/status/worker/joins/mergeCheck only), create (tasks batch: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, form, repo, pr, shipPr, parentId, autoStart}] in one call; autoStart spawns a Queued task automatically when all joins are Done), update (taskId, patch; runtime opencode|grok-build-cli; goalAppend/doneBarAppend append text instead of replacing; autoStart), set_status (taskId, status: For Review|Done|Canceled), answer (taskId, answer), add_decision (text), add_note (taskId, text), archive_done (taskIds?). Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "taskId", "tasks", "patch", "status", "answer", "text", "decision", "taskIds", "full", "light", "goalAppend", "doneBarAppend", "autoStart"]),
         execute: wrap((caller, args) => service.taskAction(caller, args)),
@@ -296,7 +296,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_worker",
         description:
-          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, runtime?: opencode|grok-cli, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, runtime?, workerName?), replace (same as steer with replace=true), pause (alias stop; taskId; interrupts active worker, keeps task In Progress, resume with steer kind resume), result/get (taskId, full?: true for goal/report, light?: compact worker/joins/mergeCheck). OpenCode is the default runtime; grok-cli uses the Grok Build CLI subscription via ACP and accepts grok/grok-4.7#high or xai/grok-4.7#high models. Model order: explicit > tag mapping > project default > worker agent > coordinator (OpenCode only). Details: oc-local-project skill.",
+          "Start and steer worker sessions. Actions: spawn (taskId, goal?, doneBar?, constraints?, tag?, form?, repo?, runtime?: opencode|grok-build-cli, shipPr?, pr?, startPr?, start?, agent?, model?, workerName?, approveInitialCommit?), steer (taskId, message, kind?, replace?, model?, runtime?, workerName?), replace (same as steer with replace=true), pause (alias stop; taskId; interrupts active worker, keeps task In Progress, resume with steer kind resume), result/get (taskId, full?: true for goal/report, light?: compact worker/joins/mergeCheck). OpenCode is the default runtime; grok-build-cli uses the Grok Build CLI subscription via ACP and accepts grok/grok-4.7#high or xai/grok-4.7#high models. Model order: explicit > tag mapping > project default > worker agent > coordinator (OpenCode only). Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "taskId", "goal", "doneBar", "constraints", "tag", "form", "repo", "runtime", "shipPr", "pr", "startPr", "start", "agent", "model", "workerName", "approveInitialCommit", "gitName", "gitEmail", "message", "kind", "replace", "full", "light"]),
         execute: wrap((caller, args) => service.workerAction(caller, args)),
@@ -304,7 +304,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_watch",
         description:
-          "Manage local timers. Actions: list, add_pr (taskId, pr, repo?, interval?), add_subscription (label/name, prompt, trigger, taskId?, pr?, expires?), pause (id), resume (id), remove (id), set_report (at?, planFile?), clear_report. Timers run while OpenCode runs; missed slots fire once late; failed delivery retries about once a minute. Details: oc-local-project skill.",
+          "Manage local timers. Actions: list, add_pr (taskId, pr, repo?, interval?), add_subscription (label/name, prompt, trigger, taskId?, pr?, expires?), pause (id), resume (id), remove (id), set_report (at?, planFile?), clear_report. Timers run while OpenCode runs; missed slots fire once late; failed delivery retries about once a minute. Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "taskId", "pr", "repo", "interval", "label", "name", "prompt", "trigger", "every", "cron", "tz", "at", "expires", "id", "by", "planFile"]),
         execute: wrap((caller, args) => service.watchAction(caller, args)),
@@ -312,7 +312,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_pr",
         description:
-          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?, verbose?, markDone?, verify?) merges a non-PR worktree branch into the shared checkout and returns a short diff summary (verbose adds full merge output; markDone:true sets Done after success; verify:true runs the project verify command and returns compact evidence); verify (taskId?; runs the project verify command in the task checkout or shared checkout and returns compact evidence). Details: oc-local-project skill.",
+          "Check and merge a task PR. Actions: sync (taskId, pr?, repo?, allowNoChecks?) checks PR state/draft, merge-tree, CI vs exact base, review-thread replies, then steers the worker once per new failure/head; merge (taskId, method?, allowNoChecks?) requires a ready For Review PR and pins the checked head; merge_local (taskId, baseBranch?, verbose?, markDone?, verify?) merges a non-PR worktree branch into the shared checkout and returns a short diff summary (verbose adds full merge output; markDone:true sets Done after success; verify:true runs the project verify command and returns compact evidence); verify (taskId?; runs the project verify command in the task checkout or shared checkout and returns compact evidence). Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "taskId", "pr", "repo", "allowNoChecks", "method", "baseBranch", "verbose", "markDone", "verify"]),
         execute: wrap((caller, args) => service.prAction(caller, args)),
@@ -320,7 +320,7 @@ export default Plugin.define({
       editor.add({
         name: "oc_lp_cleanup",
         description:
-          "Clean finished worktrees, merged coord/hold branches, stale recovery directories, and dead extra workspaces. Args: slug?, baseBranch?, forceWorktrees?, confirmBranches?, staleDirs?, removeWorkspaces?. Active tasks are protected; the tool reports everything removed or kept and why. Details: oc-local-project skill.",
+          "Clean finished worktrees, merged coord/hold branches, stale recovery directories, and dead extra workspaces. Args: slug?, baseBranch?, forceWorktrees?, confirmBranches?, staleDirs?, removeWorkspaces?. Active tasks are protected; the tool reports everything removed or kept and why. Details: opencode-local-project skill.",
         options: { permission: "oc_lp" },
         input: inputSchema(["action", "slug", "baseBranch", "forceWorktrees", "confirmBranches", "staleDirs", "removeWorkspaces", "removeWorkspace"]),
         execute: wrap((caller, args) => service.cleanupAction(caller, args)),
@@ -330,14 +330,14 @@ export default Plugin.define({
     try {
       await service.retryPendingNotifications()
     } catch (err) {
-      console.error("[oc-local-project] initial notification retry error:", err)
+      console.error("[opencode-local-project] initial notification retry error:", err)
     }
     await syncTimers()
     periodicHandle = setInterval(() => {
       void periodicSweep()
     }, 20_000)
     ;(periodicHandle as any).unref?.()
-    console.log("[oc-local-project] plugin ready")
+    console.log("[opencode-local-project] plugin ready")
 
     return () => {
       eventController.abort()

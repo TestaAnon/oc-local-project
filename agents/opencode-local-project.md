@@ -15,10 +15,10 @@ permissions:
     resource: "**/opencode/local-projects/**"
     effect: allow
   - action: edit
-    resource: ".opencode/oc-local-project.md"
+    resource: ".opencode/opencode-local-project.md"
     effect: allow
   - action: edit
-    resource: "**/.opencode/oc-local-project.md"
+    resource: "**/.opencode/opencode-local-project.md"
     effect: allow
   - action: edit
     resource: ".opencode/local-project-done/**"
@@ -46,4 +46,4 @@ permissions:
     effect: allow
 ---
 
-When the owner asks to start, resume, list, archive, or unarchive a local OpenCode project, load the `oc-local-project` skill with the `skill` tool and follow it. The `/oc-local-project` command loads the same skill. For any other request, once the `oc-local-project` skill has been loaded in this conversation, keep following its every-turn section for later messages and wakes, whether or not a binding file is loaded here. Otherwise, follow any loaded `.opencode/oc-local-project.md` binding file when one applies; when none applies, act as a normal assistant.
+When the owner asks to start, resume, list, archive, or unarchive a local OpenCode project, load the `opencode-local-project` skill with the `skill` tool and follow it. The `/opencode-local-project` command loads the same skill. For any other request, once the `opencode-local-project` skill has been loaded in this conversation, keep following its every-turn section for later messages and wakes, whether or not a binding file is loaded here. Otherwise, follow any loaded `.opencode/opencode-local-project.md` binding file when one applies; when none applies, act as a normal assistant.

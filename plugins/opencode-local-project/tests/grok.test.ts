@@ -220,7 +220,7 @@ async function spawnGrok(t: Awaited<ReturnType<typeof setup>>, extra: Record<str
     slug: t.slug,
     action: "spawn",
     taskId: t.taskId,
-    runtime: "grok-cli",
+    runtime: "grok-build-cli",
     model: "grok/grok-4.7#high",
     ...extra,
   })
@@ -228,20 +228,20 @@ async function spawnGrok(t: Awaited<ReturnType<typeof setup>>, extra: Record<str
   return res
 }
 
-describe("grok-cli worker runtime", () => {
+describe("grok-build-cli worker runtime", () => {
   test("spawns with project runtime/model mapping, completes once, and steers the same session on follow-up", async () => {
     const t = await setup("grokbasic")
-    const rt = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-cli" })
+    const rt = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-build-cli" })
     expect(rt.ok).toBe(true)
-    expect(rt.workerRuntime).toBe("grok-cli")
+    expect(rt.workerRuntime).toBe("grok-build-cli")
     const md = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "xai/grok-4.7#high" })
     expect(md.ok).toBe(true)
     expect(md.workerModel).toBe("xai/grok-4.7#high")
 
     const spawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: t.taskId })
     expect(spawn.ok).toBe(true)
-    expect(spawn.runtime).toBe("grok-cli")
-    expect(spawn.worker.runtime).toBe("grok-cli")
+    expect(spawn.runtime).toBe("grok-build-cli")
+    expect(spawn.worker.runtime).toBe("grok-build-cli")
     expect(spawn.worker.model).toEqual({ providerID: "xai", id: "grok-4.7", variant: "high" })
     expect(spawn.worker.status).toBe("running")
     expect(spawn.worker.sessionID.startsWith("fake-grok-session-")).toBe(true)
@@ -432,7 +432,7 @@ describe("grok-cli worker runtime", () => {
     const after = await readState(t.store)
     const worker = after.tasks.find((x: any) => x.id === t.taskId).worker
     expect(worker.sessionID).not.toBe(spawn.worker.sessionID)
-    expect(worker.runtime).toBe("grok-cli")
+    expect(worker.runtime).toBe("grok-build-cli")
     expect(worker.status).toBe("running")
     await waitForLog(t.logFile, (e) => e.type === "session-load-error", "session-load-error")
     const prompts = await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 2, "replacement prompt")
@@ -459,9 +459,9 @@ describe("grok-cli worker runtime", () => {
     })
     expect(rep.ok).toBe(true)
     expect(rep.replaced).toBe(true)
-    expect(rep.runtime).toBe("grok-cli")
+    expect(rep.runtime).toBe("grok-build-cli")
     expect(rep.worker.sessionID).not.toBe(oldSid)
-    expect(rep.worker.runtime).toBe("grok-cli")
+    expect(rep.worker.runtime).toBe("grok-build-cli")
     expect(rep.worker.model).toEqual({ providerID: "grok", id: "grok-4.7", variant: "high" })
     expect(rep.worker.status).toBe("running")
     await waitForLogCount(t.logFile, (e) => e.type === "process-start", 2, "replacement process")
@@ -623,7 +623,7 @@ describe("grok-cli worker runtime", () => {
     const badRuntime = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "docker" })
     expect(badRuntime.ok).toBe(false)
     expect(badRuntime.error).toContain("Unsupported runtime")
-    const okRuntime = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-cli" })
+    const okRuntime = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-build-cli" })
     expect(okRuntime.ok).toBe(true)
     const plainModel = await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "grok-4.7#high" })
     expect(plainModel.ok).toBe(true)
@@ -644,16 +644,16 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
-      runtime: "grok-cli",
+      runtime: "grok-build-cli",
     })
     expect(mismatch.ok).toBe(false)
     expect(mismatch.error).toContain("not a Grok model")
 
     const badPatch = await t.service.taskAction(t.caller, { slug: t.slug, action: "update", taskId: t.taskId, patch: { runtime: "docker" } })
     expect(badPatch.ok).toBe(false)
-    const patch = await t.service.taskAction(t.caller, { slug: t.slug, action: "update", taskId: t.taskId, patch: { runtime: "grok-cli" } })
+    const patch = await t.service.taskAction(t.caller, { slug: t.slug, action: "update", taskId: t.taskId, patch: { runtime: "grok-build-cli" } })
     expect(patch.ok).toBe(true)
-    expect(patch.task.runtime).toBe("grok-cli")
+    expect(patch.task.runtime).toBe("grok-build-cli")
 
     const badCreate = await t.service.taskAction(t.caller, {
       slug: t.slug,
@@ -666,7 +666,7 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
-      runtime: "grok-cli",
+      runtime: "grok-build-cli",
       model: "anthropic/claude-sonnet#high",
     })
     expect(badExplicit.ok).toBe(false)
@@ -680,7 +680,7 @@ describe("grok-cli worker runtime", () => {
       model: "grok/grok-4.7#xhigh",
     })
     expect(spawn.ok).toBe(true)
-    expect(spawn.runtime).toBe("grok-cli")
+    expect(spawn.runtime).toBe("grok-build-cli")
     expect(spawn.worker.model).toEqual({ providerID: "grok", id: "grok-4.7", variant: "xhigh" })
     const start = await waitForLog(t.logFile, (e) => e.type === "process-start", "process start")
     expect(JSON.parse(start.grokConfig).models.default_reasoning_effort).toBe("xhigh")
@@ -689,9 +689,9 @@ describe("grok-cli worker runtime", () => {
     await waitForWorker(t.store, t.taskId, (w) => w.status === "finished", "finish")
   })
 
-  test("auto-routes resolved models to grok-cli or opencode while allowing an explicit runtime override", async () => {
+  test("auto-routes resolved models to grok-build-cli or opencode while allowing an explicit runtime override", async () => {
     const t = await setup("grokauthoroute")
-    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-cli" })).ok).toBe(true)
+    expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "grok-build-cli" })).ok).toBe(true)
     expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", model: "xai/grok-4.7#high" })).ok).toBe(true)
     expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_model", tag: "media", model: "opencode-go/muse-ember-1.1#high" })).ok).toBe(true)
     const created = await t.service.taskAction(t.caller, {
@@ -701,7 +701,7 @@ describe("grok-cli worker runtime", () => {
     })
     const mediaId = created.created[0].id
 
-    // Project default runtime is grok-cli, but the tag-mapped non-Grok model routes to opencode.
+    // Project default runtime is grok-build-cli, but the tag-mapped non-Grok model routes to opencode.
     const mediaSpawn = await t.service.workerAction(t.caller, { slug: t.slug, action: "spawn", taskId: mediaId })
     expect(mediaSpawn.ok).toBe(true)
     expect(mediaSpawn.runtime).toBeUndefined()
@@ -712,7 +712,7 @@ describe("grok-cli worker runtime", () => {
     let state = await readState(t.store)
     expect(state.tasks.find((x: any) => x.id === mediaId).runtime).toBe("opencode")
 
-    // Project runtime opencode still routes a Grok model through grok-cli.
+    // Project runtime opencode still routes a Grok model through grok-build-cli.
     expect((await t.service.projectAction(t.caller, { slug: t.slug, action: "set_worker_runtime", runtime: "opencode" })).ok).toBe(true)
     const grokSpawn = await t.service.workerAction(t.caller, {
       slug: t.slug,
@@ -721,11 +721,11 @@ describe("grok-cli worker runtime", () => {
       model: "grok/grok-4.7#high",
     })
     expect(grokSpawn.ok).toBe(true)
-    expect(grokSpawn.runtime).toBe("grok-cli")
+    expect(grokSpawn.runtime).toBe("grok-build-cli")
     expect(t.ctx.created.length).toBe(1)
     await waitForLogCount(t.logFile, (e) => e.type === "prompt-start", 1, "auto-routed Grok prompt")
     state = await readState(t.store)
-    expect(state.tasks.find((x: any) => x.id === t.taskId).runtime).toBe("grok-cli")
+    expect(state.tasks.find((x: any) => x.id === t.taskId).runtime).toBe("grok-build-cli")
 
     // Explicit runtime still overrides auto-routing when compatible (opencode with the project Grok model).
     const created2 = await t.service.taskAction(t.caller, {
@@ -754,7 +754,7 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
-      runtime: "grok-cli",
+      runtime: "grok-build-cli",
       model: "grok/grok-4.7#high",
     })
     expect(res.ok).toBe(false)
@@ -773,7 +773,7 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
-      runtime: "grok-cli",
+      runtime: "grok-build-cli",
       model: "grok/grok-4.7#high",
       goal: "Do the thing [FAKE_PROMPT_ERROR:upstream boom] and finish.",
     })
@@ -794,7 +794,7 @@ describe("grok-cli worker runtime", () => {
       slug: t.slug,
       action: "spawn",
       taskId: t.taskId,
-      runtime: "grok-cli",
+      runtime: "grok-build-cli",
       model: "grok/grok-4.7#high",
       goal: "Do the thing [FAKE_PROMPT_ERROR:Step interrupted] and finish.",
     })

@@ -376,7 +376,7 @@ export async function parseLegacyStore(storeDir: string, now = Date.now()): Prom
         name: workerName || `worker ${task.id}`,
         sessionID: workerSessionID || "",
         ownerSessionID: owner,
-        agent: "oc-local-project-worker",
+        agent: "opencode-local-project-worker",
         model: null,
         attempt: Number.isInteger(attempt) && attempt > 0 ? attempt : 1,
         redirects: Number.isInteger(redirects) && redirects >= 0 ? redirects : 0,

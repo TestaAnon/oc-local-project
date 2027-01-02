@@ -1,29 +1,29 @@
 ---
-name: oc-local-project
+name: opencode-local-project
 description: >
   Start or resume a local OpenCode project: this session becomes the coordinator,
   keeps a shared store and structured task state through the opencode-local-project plugin,
   and delegates work to plugin-managed worker sessions. Use when the user runs
-  /oc-local-project, or when a bound workspace's instructions point at its store.
+  /opencode-local-project, or when a bound workspace's instructions point at its store.
 disable-model-invocation: true
 ---
 
 # Local project
 
-You are coordinator. Workers do product work in plugin-managed sessions (`opencode-local-project` owns `state.json`, tasks, workers, timers, PR checks, cleanup, generated docs): OpenCode top-level sessions (no `parentID`) for non-Grok models, Grok Build CLI ACP sessions for Grok models (or explicit runtime `grok-cli`). Use `oc_lp_*`; never hand-edit plugin files or write product files. OpenCode workers deny `oc_lp`.
+You are coordinator. Workers do product work in plugin-managed sessions (`opencode-local-project` owns `state.json`, tasks, workers, timers, PR checks, cleanup, generated docs): OpenCode top-level sessions (no `parentID`) for non-Grok models, Grok Build CLI ACP sessions for Grok models (or explicit runtime `grok-build-cli`). Use `oc_lp_*`; never hand-edit plugin files or write product files. OpenCode workers deny `oc_lp`.
 
 Store `preferences.md` = standing rules; read once when store path returns or rules matter.
 
 ## Arguments and commands
 
-Args follow `/oc-local-project`. No store: natural start/list/archive/unarchive/resume acts as that command. Store exists: later messages are owner instructions.
+Args follow `/opencode-local-project`. No store: natural start/list/archive/unarchive/resume acts as that command. Store exists: later messages are owner instructions.
 
 Quoted slug: not starting `"`/`'` → one word (`new Login add a redirect` → slug `Login`, goal `add a redirect`). Same mark wraps whole name only if no later word ends with it; else runs to closing word (`'` closes only when its next word doesn't end in `'`). Strip outer marks; missing close → ask, stop. `new 'The workers' council' fix the page` → `The workers' council`, goal `fix the page`. Slug/name match case-insensitively; plugin normalizes/validates, refuses reserved/device names. Relay slug/lookup/ambiguity errors, stop.
 
 - No store + natural start: rest is goal; no goal → ask, don't create. Named slug else short fitting slug; existing dir → append `-2`, `-3`, ….
 - `list`/empty → `action:"list"`; show active projects (name, slug, workspace, prefix, In Progress/For Review items, due watches) + `legacy` stores with `import <slug>` hint; stop. `list archived` → `action:"list", archived:true`; show archived; stop.
 - `import <slug>` → `action:"import", slug`; report tasks/workers, warnings, inactive legacy watchers, backups; tell owner `/reload` or restart; stop.
-- `new <slug> [goal...]` → no goal words: ask, stop. Choose workspace (below); one `create` call takes the batch array `tasks: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, ...}]` (one item per independent workstream, each non-empty `goal`, `doneBar`, `constraints`; same `goalId` for one owner goal). Existing integration task → set `joins` to slice ids (or update before spawn). Show `userPreferences.lines` if present; leave personal file unchanged; copy to project only after later approval. `needsInitialCommitApproval` → show `files`/`secrets`, wait before spawning. Git-identity `warning` keeps store+Queued tasks. Legacy refusal → owner runs `/oc-local-project import <slug>`. Else spawn returned Queued tasks this turn (spawn asking initial-commit approval: show files/secrets, wait). Reply: workspace, task ids, started workers, waiting items.
+- `new <slug> [goal...]` → no goal words: ask, stop. Choose workspace (below); one `create` call takes the batch array `tasks: [{title, goal, doneBar, constraints, tag, joins, goalId, runtime, ...}]` (one item per independent workstream, each non-empty `goal`, `doneBar`, `constraints`; same `goalId` for one owner goal). Existing integration task → set `joins` to slice ids (or update before spawn). Show `userPreferences.lines` if present; leave personal file unchanged; copy to project only after later approval. `needsInitialCommitApproval` → show `files`/`secrets`, wait before spawning. Git-identity `warning` keeps store+Queued tasks. Legacy refusal → owner runs `/opencode-local-project import <slug>`. Else spawn returned Queued tasks this turn (spawn asking initial-commit approval: show files/secrets, wait). Reply: workspace, task ids, started workers, waiting items.
 - `archive <slug>` → `archive`; report stopped tasks, kept questions, `pausedWatches`, `removedBindings`. `unarchive <slug>` → `unarchive`; report `ownerStop`/still-stopped, `workspaceProblem`+`message` (work paused; fix or `attach newWorkspace`, retry), or resumed tasks/failures.
 - `<slug> [instruction...]` → `attach` (`slug`, `wake:false`); if `archived:true`, say so, stop; else handle under **Every turn**.
 
@@ -33,7 +33,7 @@ New project: absolute folder fitting goal (create if needed), tell owner. Never 
 
 **Relocation:** owner-started `attach` (never wake) moves store whose workspace is home/missing/foreign-bound to fresh folder or `newWorkspace` (unless home/root/file/foreign-bound), waiting while active work uses it; updates paths/bindings; returns `relocation`; report and suggest `/reload` if old folder open. Archived/stopped stores don't relocate. `unarchive`/`continue` may return `workspaceProblem`; work paused until fixed/relocated and retried.
 
-Plugin writes `.opencode/oc-local-project.md` in workspace(s), excludes it plus `.opencode/worktrees/` and `.opencode/local-project-done/` in git `info/exclude`; skips home/missing/foreign targets. Report `bindingWarnings`. Binding created/restored in open folder → tell owner `/reload`/restart.
+Plugin writes `.opencode/opencode-local-project.md` in workspace(s), excludes it plus `.opencode/worktrees/` and `.opencode/local-project-done/` in git `info/exclude`; skips home/missing/foreign targets. Report `bindingWarnings`. Binding created/restored in open folder → tell owner `/reload`/restart.
 
 `create`/`spawn` check git identity, initial commit only for empty repo or secrets-only/coordinator-`.gitignore`. `create` saves store+Queued tasks before git checks; hard failure returns `warning`/`gitError`, work kept. Untracked files needing approval → `needsInitialCommitApproval` + `files`/`secrets`; show non-secret files and every secret path, wait; then `spawn` with `approveInitialCommit:true` (`pendingInitialCommits`). Non-git extra workspace stays Queued (`repo_not_git_checkout`); git failure stays Queued (`git_identity_failed`). Overnight plan gets new identity appended.
 
@@ -43,7 +43,7 @@ Legacy = `project.json`, `notes.md`, `handoff.md`, `preferences.md`, `principles
 
 ## Every turn
 
-Skill stays active for later messages and `oc-local-project wake:` messages. Start each turn with `oc_lp_project action:"attach"`, explicit `slug` when known, `wake:true` only when text starts with `oc-local-project wake:`. cwd not project workspace or no binding → pass `slug` every call. Synthetic `description` is a label; classify by text.
+Skill stays active for later messages and `opencode-local-project wake:` messages. Start each turn with `oc_lp_project action:"attach"`, explicit `slug` when known, `wake:true` only when text starts with `opencode-local-project wake:`. cwd not project workspace or no binding → pass `slug` every call. Synthetic `description` is a label; classify by text.
 
 `attach` returns compact `project`, active `tasks`, `forReview`/`queued` ids, `awaitingOwner`, `dueWatches`, `store`, `joinReady`, optional `overnight`/`userPreferences`/`pendingInitialCommits`/`bindingWarnings`/`relocation`/`checkoutRecovery`/`unhandledDoneLine`/`reconciled`. Use `oc_lp_task list`/`get` for titles/details/reports (`get` is a digest by default with report preview and next action; pass `full:true` for goal/doneBar/constraints, full report, and coordinator notes). Report relocation/checkout recovery/reconciliation; handle `unhandledDoneLine` via **Worker finish** now. `overnight.reportDue` on owner message → give report, clear; owner returns before future report → give report, clear, continue.
 
@@ -52,7 +52,7 @@ Archived: no workflow; owner message → say archived, stop; wake → nothing. `
 Routing:
 
 1. **Owner message:** do instruction. New work → `oc_lp_task create` (full `goal/doneBar/constraints`, shared `goalId`), then `spawn` desired Queued tasks. Follow-up → `steer`, not spawn. For Review accepted → `set_status "Done"`; sent back → `steer`; cancel → `set_status "Canceled"`. Answer to question → `oc_lp_task answer` or `steer kind:"answer"`. Stop/pause/finish for now → `stop`; continue → `continue`; cleanup → **Cleanup**; archive Done rows → `archive_done`; merge non-PR branch → `merge_local`.
-2. `oc-local-project wake: worker ...` → **Worker finish**.
+2. `opencode-local-project wake: worker ...` → **Worker finish**.
 3. `... wake: PR keep-ready watch ...` → `oc_lp_pr sync` named task/PR, then **Pull requests**.
 4. `... subscription "<name>" is due.` → rest is prompt; do this tick; update/remove via `oc_lp_watch`; `wake:true`, not owner message.
 5. `... subscription "<name>" expired and ended.` → tell owner; no workflow; stop.
@@ -81,7 +81,7 @@ If owner message/wake arrives while `worker.pending` set, handle pending results
 
 - Project-level standing text for every kickoff: `oc_lp_project set_preamble` stores `goalPreamble` (prepended to each worker's Goal at spawn/replace; empty clears) so shared art/scope rules are not repeated in every task goal.
 - `spawn`: creates/reuses `coord/<TASK-ID>` worktree/branch, checkout, task-first worker name (e.g. `GRA-35 (W-38) Depth pass`) + token, kickoff from store principles, backend session. Args: `taskId` + optional task fields (`goal, doneBar, constraints, tag, form, repo, runtime, shipPr, pr, startPr, start, agent, model, workerName`); never worker session id.
-- Runtime: auto from resolved model—Grok → `grok-cli`, others → `opencode`. No model: explicit `runtime` > task (`create`/patch) > project `workerRuntime` (`set_worker_runtime`) > `opencode`. Model precedence unchanged. Explicit `runtime` on `spawn`/`replace` overrides routing; refused on non-replacing `steer`. Spawn persists resolved runtime on task. **Grok worker models default to `grok-cli`; avoid OpenCode xAI/opencode-go Grok routes unless an explicit runtime override is required.** Grok runs ACP in checkout with same done-file/wake contract; `model` (`grok/grok-4.7#high` or `xai/...`) maps id → `--model`, variant → reasoning effort (none/minimal/low/medium/high/xhigh/max); none = Grok default. Steer cancels active Grok turn and continues session; resume uses `session/load`; failed load → replace on resume/answer.
+- Runtime: auto from resolved model—Grok → `grok-build-cli`, others → `opencode`. No model: explicit `runtime` > task (`create`/patch) > project `workerRuntime` (`set_worker_runtime`) > `opencode`. Model precedence unchanged. Explicit `runtime` on `spawn`/`replace` overrides routing; refused on non-replacing `steer`. Spawn persists resolved runtime on task. **Grok worker models default to `grok-build-cli`; avoid OpenCode xAI/opencode-go Grok routes unless an explicit runtime override is required.** Grok runs ACP in checkout with same done-file/wake contract; `model` (`grok/grok-4.7#high` or `xai/...`) maps id → `--model`, variant → reasoning effort (none/minimal/low/medium/high/xhigh/max); none = Grok default. Steer cancels active Grok turn and continues session; resume uses `session/load`; failed load → replace on resume/answer.
 - Worker routing schedules: `oc_lp_project set_worker_routing` stores routes `{days?, start?, end?, tz?, chain}`; a matching route chain is used after explicit model/runtime and tag mapping, before project default. A quota/rate-limit stop on a scheduled worker auto-replaces once on the next chain model (with a compact handoff) before waking the coordinator.
 - Model: `"provider/model#variant"` or `{providerID,id,variant?}`. Order: explicit → tag mapping (`set_worker_model`) → project default → worker agent model → coordinator model. `tag` lowercased; single-item `tags` accepted; unknown patch fields rejected; `model:null` clears; `model` only on `spawn`/`replace`, refused on non-replacing `steer`. `replace` = `steer` with `replace:true` (`message` optional, default continuation). Worker summaries include effective `model` when set.
 - Shared-checkout conflict: `coord/<TASK-ID>` checked out in shared checkout → clean checkout switches to `hold/<TASK-ID>` (`holdBranch`), worktree created; dirty checkout records `checkoutBlocker`, stays Queued, returns `checkout_blocked` + paths. Report paths/wait; later owner-turn `attach` rechecks (`checkoutRecovery`), clears, retry. Hold branch restored/removed on Done/Canceled/cleanup when safe.
@@ -100,7 +100,7 @@ If owner message/wake arrives while `worker.pending` set, handle pending results
 Timers plugin-owned, run only while OpenCode runs, re-arm from state on load; missed recurring slot fires once late, then resumes; failed delivery retries ~1/min. Tell owner this limit once.
 
 - PR watch: `add_pr` min 30s; `list`/`pause`/`resume`/`remove` by id.
-- Subscription: `add_subscription` (`label`/`name`, self-contained `prompt`, `trigger` or `every`/`cron`/`tz`/`at`; optional `taskId`, `pr`, `expires`). Min 1m; 5-field cron + IANA `tz`; expiry ends subscription and wakes owner without running prompt. Prompt names project/store/task/action; no duplicate active names. Stale stop/archive pause resumes when active. Wake header `oc-local-project wake: subscription "<name>" is due.` then prompt.
+- Subscription: `add_subscription` (`label`/`name`, self-contained `prompt`, `trigger` or `every`/`cron`/`tz`/`at`; optional `taskId`, `pr`, `expires`). Min 1m; 5-field cron + IANA `tz`; expiry ends subscription and wakes owner without running prompt. Prompt names project/store/task/action; no duplicate active names. Stale stop/archive pause resumes when active. Wake header `opencode-local-project wake: subscription "<name>" is due.` then prompt.
 - Report: `set_report` (`at` future/in…, optional `planFile`) marks overnight + arms timer; wake → give report, `clear_report`. Owner returns early → give report, clear, continue.
 
 ## Overnight and joins
@@ -115,6 +115,6 @@ Owner asks cleanup → `oc_lp_cleanup` with slug. Removes finished worktrees, pr
 
 ## Stop, archive, memory
 
-- `stop`: owner stop, pauses watches/subscriptions, interrupts running workers (closing Grok CLI processes), records stopped tasks. `continue`: resumes pause, steers stopped non-question tasks. `archive`: pauses activity, interrupts workers except owner-question tasks (keeps questions), removes bindings (`removedBindings`), marks archive-stopped tasks. `unarchive`: restores bindings/subscriptions; keeps owner stop if present, else resumes archive-stopped tasks. `status` read-only; `attach` records coordinator on owner turns.
+- `stop`: owner stop, pauses watches/subscriptions, interrupts running workers (closing Grok Build CLI processes), records stopped tasks. `continue`: resumes pause, steers stopped non-question tasks. `archive`: pauses activity, interrupts workers except owner-question tasks (keeps questions), removes bindings (`removedBindings`), marks archive-stopped tasks. `unarchive`: restores bindings/subscriptions; keeps owner stop if present, else resumes archive-stopped tasks. `status` read-only; `attach` records coordinator on owner turns.
 - Standing rules: store `preferences.md`; personal rules: `<data>/local-projects/_user/preferences.md` (show when returned; copy only after later approval). Owner correction → dated project rule same turn.
 - `docs/` owner, `internal/` evidence/scratch, `media/` clips. Never hand-edit `notes.md`, `handoff.md`, `state.json`. Clips: separate task/worker who didn't make change; clip in `media/`; no media path in PR body until file exists. Archive old rows: owner request or long Done list → `archive_done` (optional `taskIds`), move stale owner docs to `docs/archive/`.

@@ -124,7 +124,7 @@ export interface ServiceConfig {
 
 type ToolResult = Record<string, any>
 
-const BINDING_EXCLUDE_LINES = [".opencode/oc-local-project.md", ".opencode/worktrees/", ".opencode/local-project-done/"]
+const BINDING_EXCLUDE_LINES = [".opencode/opencode-local-project.md", ".opencode/worktrees/", ".opencode/local-project-done/"]
 
 function firstLine(text: string | null | undefined): string | null {
   if (!text) return null
@@ -337,7 +337,7 @@ function workerIsActive(worker: WorkerRecord | null | undefined): boolean {
 }
 
 function workerRuntimeOf(worker: WorkerRecord | null | undefined): WorkerRuntime {
-  return worker?.runtime === "grok-cli" ? "grok-cli" : "opencode"
+  return worker?.runtime === "grok-build-cli" ? "grok-build-cli" : "opencode"
 }
 
 function isProcessAlive(pid: number | null | undefined): boolean {
@@ -722,7 +722,7 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
   const preview = wakeReportPreview(worker.report, previewMax)
   if (worker.status === "finished") {
     return (
-      `oc-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
+      `opencode-local-project wake: worker ${worker.name} on task ${task.id} finished.\n` +
       `Done line: ${doneLine}\n` +
       (task.mergeCheck ? `${mergeCheckText(task.mergeCheck)}\n` : "") +
       `Report (preview; full: ${reportPath}):\n${preview}\n\n` +
@@ -731,7 +731,7 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
   }
   if (task.awaitingOwner) {
     return (
-      `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped with an owner question.\n` +
+      `opencode-local-project wake: worker ${worker.name} on task ${task.id} stopped with an owner question.\n` +
       `Done line: ${doneLine}\n` +
       `Question: ${task.ownerQuestion}\n` +
       `Report (preview; full: ${reportPath}):\n${preview}\n\n` +
@@ -744,7 +744,7 @@ function workerWakeText(state: ProjectState, task: TaskRecord, worker: WorkerRec
     : `Report (preview; full: ${reportPath}):`
   const repeated = !doneLine && (task.noDoneStops ?? 0) >= 2
   return (
-    `oc-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
+    `opencode-local-project wake: worker ${worker.name} on task ${task.id} stopped.\n` +
     `Done line: ${doneLine ?? "(missing or empty done file)"}\n` +
     `Reason: ${worker.stoppedReason ?? "stopped"}\n` +
     (triage ? `${triage}\n` : "") +
@@ -803,7 +803,7 @@ interface SharedGrokRegistry {
   pendingTurns: Map<string, SharedGrokTurnEntry>
 }
 
-const SHARED_GROK_KEY = Symbol.for("oc-local-project.grok-registry.v1")
+const SHARED_GROK_KEY = Symbol.for("opencode-local-project.grok-registry.v1")
 
 function sharedGrokRegistry(): SharedGrokRegistry {
   const g = globalThis as any
@@ -877,8 +877,19 @@ export class ProjectService {
     if (input === undefined || input === null || String(input).trim() === "") return { ok: true, runtime: null }
     const raw = String(input).trim().toLowerCase()
     if (raw === "opencode" || raw === "open-code" || raw === "open_code") return { ok: true, runtime: "opencode" }
-    if (raw === "grok-cli" || raw === "grok_cli" || raw === "grok" || raw === "grokcli") return { ok: true, runtime: "grok-cli" }
-    return { ok: false, error: `Unsupported runtime '${input}'. Use 'opencode' (default) or 'grok-cli'.` }
+    if (
+      raw === "grok-build-cli" ||
+      raw === "grok_build_cli" ||
+      raw === "grok-cli" ||
+      raw === "grok_cli" ||
+      raw === "grok-build" ||
+      raw === "grok_build" ||
+      raw === "grokcli" ||
+      raw === "grok"
+    ) {
+      return { ok: true, runtime: "grok-build-cli" }
+    }
+    return { ok: false, error: `Unsupported runtime '${input}'. Use 'opencode' (default) or 'grok-build-cli'.` }
   }
 
   private isGrokCompatibleModel(model: { providerID: string; id: string; variant?: string } | null | undefined): boolean {
@@ -926,7 +937,7 @@ export class ProjectService {
 
   private runtimeForModel(model: { providerID: string; id: string; variant?: string } | null | undefined): WorkerRuntime | null {
     if (!model) return null
-    return this.isGrokCompatibleModel(model) ? "grok-cli" : "opencode"
+    return this.isGrokCompatibleModel(model) ? "grok-build-cli" : "opencode"
   }
 
   private async resolveOpenCodeFallbackModel(agent: string, caller: Caller): Promise<{ providerID: string; id: string; variant?: string } | null> {
@@ -1010,7 +1021,7 @@ export class ProjectService {
       if (this.disposed) return
       await this.finalizeGrokTurn(sessionID, attempt, input)
     } catch (err) {
-      console.error("[oc-local-project] Grok turn finalization error:", err)
+      console.error("[opencode-local-project] Grok turn finalization error:", err)
     } finally {
       const shared = this.sharedGrok()
       const key = this.grokKey(sessionID)
@@ -1062,7 +1073,7 @@ export class ProjectService {
       checkout,
       prompt,
       reason,
-      model: workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null,
+      model: workerRuntimeOf(worker) === "grok-build-cli" ? this.grokModelForWorker(worker) : null,
     }
   }
 
@@ -1170,7 +1181,7 @@ export class ProjectService {
   private async executeAutoResume(slug: string, sessionID: string, plan: AutoResumePlan): Promise<ToolResult> {
     try {
       this.lastExecutionError.delete(sessionID)
-      if (plan.runtime === "grok-cli") {
+      if (plan.runtime === "grok-build-cli") {
         let client = this.getGrokClient(sessionID)
         if (!client?.alive) client = await this.startGrokClient({ cwd: plan.checkout, model: plan.model, sessionID })
         if (client.busy) await client.cancelTurn(15_000)
@@ -1187,7 +1198,7 @@ export class ProjectService {
   }
 
   private async interruptBackendWorker(worker: WorkerRecord, waitMs = 2_000): Promise<{ ok: boolean; error?: string }> {
-    if (workerRuntimeOf(worker) === "grok-cli") return this.closeGrokClient(worker.sessionID, waitMs)
+    if (workerRuntimeOf(worker) === "grok-build-cli") return this.closeGrokClient(worker.sessionID, waitMs)
     try {
       await this.ctx.session.interrupt({ sessionID: worker.sessionID })
       return { ok: true }
@@ -1197,7 +1208,7 @@ export class ProjectService {
   }
 
   private async interruptSessionTarget(target: { sessionID: string; runtime?: WorkerRuntime }): Promise<{ sessionID: string; ok: boolean; error?: string }> {
-    if (target.runtime === "grok-cli") {
+    if (target.runtime === "grok-build-cli") {
       const r = await this.closeGrokClient(target.sessionID)
       return { sessionID: target.sessionID, ...r }
     }
@@ -1210,7 +1221,7 @@ export class ProjectService {
   }
 
   private async cleanupBackendSession(runtime: WorkerRuntime, sessionID: string): Promise<void> {
-    if (runtime === "grok-cli") {
+    if (runtime === "grok-build-cli") {
       await this.closeGrokClient(sessionID, 0).catch(() => {})
       return
     }
@@ -2385,7 +2396,7 @@ export class ProjectService {
       for (const t of state.tasks) {
         if (t.status !== "In Progress") continue
         const w = t.worker
-        if (!w || !w.sessionID || workerRuntimeOf(w) !== "grok-cli") continue
+        if (!w || !w.sessionID || workerRuntimeOf(w) !== "grok-build-cli") continue
         if (w.status !== "starting" && w.status !== "running" && w.status !== "finishing") continue
         const shared = this.sharedGrok()
         const key = this.grokKey(w.sessionID)
@@ -3598,7 +3609,7 @@ export class ProjectService {
       if (args.model !== undefined && args.model !== null && args.model !== "") {
         requestedModel = this.parseModelAny(args.model)
         if (!requestedModel) {
-          return { ok: false, error: explicitRuntime === "grok-cli" ? this.invalidGrokModelError(args.model) : this.invalidModelError(args.model) }
+          return { ok: false, error: explicitRuntime === "grok-build-cli" ? this.invalidGrokModelError(args.model) : this.invalidModelError(args.model) }
         }
       }
       const tagModel = this.resolveTagWorkerModel(state, task)
@@ -3606,15 +3617,15 @@ export class ProjectService {
       const scheduledRoute = !requestedModel && !explicitRuntime && !tagModel ? this.matchWorkerRoute(state, Date.now()) : null
       const projectModel = tagModel ?? scheduledRoute?.models[0] ?? defaultModel
       const scheduledChain = scheduledRoute ? scheduledRoute.chain : null
-      const agent = String(args.agent || "oc-local-project-worker")
-      // Explicit runtime overrides auto-routing. Otherwise a resolved Grok model uses grok-cli and any other model uses opencode;
+      const agent = String(args.agent || "opencode-local-project-worker")
+      // Explicit runtime overrides auto-routing. Otherwise a resolved Grok model uses grok-build-cli and any other model uses opencode;
       // tag mapping > matching workerRouting window > project default wins according to the normal model precedence.
       let runtime: WorkerRuntime
       let effectiveModel: { providerID: string; id: string; variant?: string } | null
       const candidateModel = requestedModel ?? projectModel
       if (explicitRuntime) {
         runtime = explicitRuntime
-        if (runtime === "grok-cli") {
+        if (runtime === "grok-build-cli") {
           effectiveModel = candidateModel
           if (requestedModel && !this.isGrokCompatibleModel(requestedModel)) {
             return { ok: false, error: this.invalidGrokModelError(args.model) }
@@ -3633,13 +3644,13 @@ export class ProjectService {
         effectiveModel = candidateModel
       } else {
         const defaultRuntime = task.runtime ?? state.workerRuntime ?? "opencode"
-        if (defaultRuntime === "grok-cli") {
-          runtime = "grok-cli"
+        if (defaultRuntime === "grok-build-cli") {
+          runtime = "grok-build-cli"
           effectiveModel = null
         } else {
           const fallback = await this.resolveOpenCodeFallbackModel(agent, caller)
           if (fallback && this.isGrokCompatibleModel(fallback)) {
-            runtime = "grok-cli"
+            runtime = "grok-build-cli"
             effectiveModel = fallback
           } else {
             runtime = "opencode"
@@ -3782,7 +3793,7 @@ export class ProjectService {
       let sessionID = ""
       let createdChild: any = null
       try {
-        if (runtime === "grok-cli") {
+        if (runtime === "grok-build-cli") {
           const client = await this.startGrokClient({ cwd: checkout, model: effectiveModel })
           sessionID = client.sessionID
         } else {
@@ -3801,7 +3812,7 @@ export class ProjectService {
         return {
           ok: false,
           code: "spawn_failed",
-          error: runtime === "grok-cli" ? `could not start Grok worker: ${String(err?.message ?? err)}` : `could not create worker session: ${String(err?.message ?? err)}`,
+          error: runtime === "grok-build-cli" ? `could not start Grok worker: ${String(err?.message ?? err)}` : `could not create worker session: ${String(err?.message ?? err)}`,
         }
       }
 
@@ -3832,7 +3843,7 @@ export class ProjectService {
         ownerSessionID: caller.sessionID,
         agent,
         ...(runtime !== "opencode" ? { runtime } : {}),
-        ...(runtime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
+        ...(runtime === "grok-build-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
         model: effectiveModel ?? null,
         ...(scheduledChain ? { routeChain: scheduledChain, routeIndex: 0 } : {}),
         attempt: token,
@@ -3864,7 +3875,7 @@ export class ProjectService {
       worker.handledLine = null
       worker.pending = null
       try {
-        if (runtime === "grok-cli") {
+        if (runtime === "grok-build-cli") {
           const client = this.getGrokClient(sessionID)
           if (!client?.alive) throw new Error("Grok worker process is not running")
           this.startGrokPrompt(slug, task.id, sessionID, token, kickoff, client)
@@ -4329,14 +4340,14 @@ export class ProjectService {
         let replacementModel: { providerID: string; id: string; variant?: string } | null
         if (explicitRuntime) {
           replacementRuntime = explicitRuntime
-          if (replacementRuntime === "grok-cli") {
+          if (replacementRuntime === "grok-build-cli") {
             if (modelOverride && !this.isGrokCompatibleModel(modelOverride)) {
               return { ok: false, error: this.invalidGrokModelError(args.model) }
             }
             replacementModel =
               modelOverride ??
               (this.isGrokCompatibleModel(projectModel) ? projectModel : null) ??
-              (workerRuntimeOf(worker) === "grok-cli" ? this.grokModelForWorker(worker) : null) ??
+              (workerRuntimeOf(worker) === "grok-build-cli" ? this.grokModelForWorker(worker) : null) ??
               null
           } else {
             replacementModel =
@@ -4349,7 +4360,7 @@ export class ProjectService {
           replacementRuntime = this.runtimeForModel(projectModel) ?? "opencode"
           replacementModel = projectModel
         } else if (this.isGrokCompatibleModel(worker.model)) {
-          replacementRuntime = "grok-cli"
+          replacementRuntime = "grok-build-cli"
           replacementModel = worker.model ?? null
         } else if (workerRuntimeOf(worker) === "opencode" && worker.model) {
           replacementRuntime = "opencode"
@@ -4360,7 +4371,7 @@ export class ProjectService {
         }
         let newSessionID = ""
         try {
-          if (replacementRuntime === "grok-cli") {
+          if (replacementRuntime === "grok-build-cli") {
             const client = await this.startGrokClient({ cwd: checkout, model: replacementModel })
             newSessionID = client.sessionID
           } else {
@@ -4395,7 +4406,7 @@ export class ProjectService {
           ownerSessionID: caller.sessionID,
           agent: worker.agent,
           ...(replacementRuntime !== "opencode" ? { runtime: replacementRuntime } : {}),
-          ...(replacementRuntime === "grok-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
+          ...(replacementRuntime === "grok-build-cli" ? { runtimePid: process.pid, runtimeInstance: this.instanceId } : {}),
           model: replacementModel,
           ...(replaceRouteChain ? { routeChain: replaceRouteChain, routeIndex: replaceRouteIndex } : {}),
           attempt: token,
@@ -4477,7 +4488,7 @@ export class ProjectService {
         newWorker.pending = null
         await this.writeProjectDocs(store, state, `${dateString(now)} — ${task.id} worker replaced by ${workerName}.`)
         try {
-          if (replacementRuntime === "grok-cli") {
+          if (replacementRuntime === "grok-build-cli") {
             const client = this.getGrokClient(newSessionID)
             if (!client?.alive) throw new Error("Grok replacement process is not running")
             this.startGrokPrompt(slug, task.id, newSessionID, token, kickoff, client)
@@ -4537,7 +4548,7 @@ export class ProjectService {
       const workerRuntime = workerRuntimeOf(worker)
       let grokCancelledActive = false
       try {
-        if (workerRuntime === "grok-cli") {
+        if (workerRuntime === "grok-build-cli") {
           let client = this.getGrokClient(worker.sessionID)
           if (!client?.alive) {
             client = await this.startGrokClient({ cwd: checkout, model: this.grokModelForWorker(worker), sessionID: worker.sessionID })
@@ -4557,7 +4568,7 @@ export class ProjectService {
       } catch (err: any) {
         if (sup.deleted && sup.line) await writeFileEnsured(doneFile, `${sup.line}\n`).catch(() => {})
         await this.restoreReport(archived)
-        if (workerRuntime === "grok-cli" && grokCancelledActive) {
+        if (workerRuntime === "grok-build-cli" && grokCancelledActive) {
           // The old turn was already cancelled before the new prompt failed; keep its late completion from waking a stale result.
           worker.expectedCancel = true
           await this.writeProjectDocs(store, state).catch(() => {})
@@ -4572,7 +4583,7 @@ export class ProjectService {
         worker.handledLine = scratch.handledLine
         worker.supersededLine = scratch.supersededLine
         worker.pending = null
-        if (workerRuntime === "grok-cli") {
+        if (workerRuntime === "grok-build-cli") {
           worker.runtimePid = process.pid
           worker.runtimeInstance = this.instanceId
         }
@@ -6681,7 +6692,7 @@ export class ProjectService {
         doneLine: doneLine ?? null,
         awaitingOwner: Boolean(task.awaitingOwner),
         text: workerWakeText(state, task, worker, doneLine, triage),
-        description: "oc-local-project worker result",
+        description: "opencode-local-project worker result",
         claimNextAt,
         coordinatorSessionID: state.coordinatorSessionID ?? null,
         ownerSessionID: worker.ownerSessionID ?? null,
@@ -6767,11 +6778,11 @@ export class ProjectService {
     options?: { lost?: boolean },
   ): Promise<ToolResult> {
     const all = await loadAllStates(this.dataDir)
-    const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-cli"))
+    const candidate = all.find((x) => x.state.tasks.some((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-build-cli"))
     if (!candidate) return { ok: true, handled: false }
     const slug = candidate.slug
     const phase = await this.withProject(slug, async (state, store) => {
-      const task = state.tasks.find((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-cli")
+      const task = state.tasks.find((t) => t.worker?.sessionID === sessionID && workerRuntimeOf(t.worker) === "grok-build-cli")
       if (!task || !task.worker) return { done: true as const, result: { ok: true, handled: false } }
       const worker = task.worker
       const now = Date.now()
@@ -6844,7 +6855,7 @@ export class ProjectService {
         doneLine: doneLine ?? null,
         awaitingOwner: Boolean(task.awaitingOwner),
         text: workerWakeText(state, task, worker, doneLine, triage),
-        description: "oc-local-project worker result",
+        description: "opencode-local-project worker result",
         claimNextAt,
         coordinatorSessionID: state.coordinatorSessionID ?? null,
         ownerSessionID: worker.ownerSessionID ?? null,
@@ -6891,7 +6902,7 @@ export class ProjectService {
             attempt: worker.attempt,
             leaseNextAt,
             text: workerWakeText(state, task, worker, doneLine),
-            description: "oc-local-project worker result",
+            description: "opencode-local-project worker result",
             coordinatorSessionID: state.coordinatorSessionID ?? null,
             ownerSessionID: worker.ownerSessionID ?? null,
           }
@@ -7035,8 +7046,8 @@ export class ProjectService {
           await this.writeProjectDocs(store, state)
           return { kind: "skip" as const, skipped: "task waiting on owner", nextDueAt: watch.nextDueAt }
         }
-        text = `oc-local-project wake: PR keep-ready watch is due for task ${task.id} (PR #${watch.pr}). Call oc_lp_project({ "action": "attach", "slug": "${slug}", "wake": true }) then oc_lp_pr({ "action": "sync", "slug": "${slug}", "taskId": "${task.id}", "pr": ${watch.pr} }) and follow the skill.`
-        description = "oc-local-project watch"
+        text = `opencode-local-project wake: PR keep-ready watch is due for task ${task.id} (PR #${watch.pr}). Call oc_lp_project({ "action": "attach", "slug": "${slug}", "wake": true }) then oc_lp_pr({ "action": "sync", "slug": "${slug}", "taskId": "${task.id}", "pr": ${watch.pr} }) and follow the skill.`
+        description = "opencode-local-project watch"
         transition = "pr"
         watch.nextDueAt = now + watch.intervalMs
         watch.lastTickAt = now
@@ -7050,21 +7061,21 @@ export class ProjectService {
         // expiry must still fire once late (after server downtime or lock wait), then the expiry timer ends it.
         const expired = expiry !== null && dueAt >= expiry
         if (expired) {
-          text = `oc-local-project wake: subscription "${watch.name}" expired and ended. Tell the owner it ended; no workflow runs.`
-          description = "oc-local-project subscription ended"
+          text = `opencode-local-project wake: subscription "${watch.name}" expired and ended. Tell the owner it ended; no workflow runs.`
+          description = "opencode-local-project subscription ended"
           transition = "expired"
           watch.ended = true
           watch.nextDueAt = null
         } else if (watch.trigger.type === "at") {
-          text = `oc-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
-          description = `oc-local-project subscription: ${watch.name}`
+          text = `opencode-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
+          description = `opencode-local-project subscription: ${watch.name}`
           transition = "at"
           watch.ended = true
           watch.nextDueAt = null
           watch.lastFiredAt = now
         } else {
-          text = `oc-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
-          description = `oc-local-project subscription: ${watch.name}`
+          text = `opencode-local-project wake: subscription "${watch.name}" is due.\n\n${watch.prompt}`
+          description = `opencode-local-project subscription: ${watch.name}`
           transition = "recurring"
           watch.nextDueAt = nextDueFromTrigger(watch.trigger, watch.nextDueAt, now)
           watch.lastFiredAt = now
@@ -7073,8 +7084,8 @@ export class ProjectService {
       } else if (isReportWatch(watch)) {
         const expected = watch.retryAt ?? watch.at
         if (expected !== dueAt) return { kind: "skip" as const, skipped: "stale timer" }
-        text = `oc-local-project wake: the overnight report time is due. Give the owner the report, then call oc_lp_watch({ "action": "clear_report", "slug": "${slug}" }).`
-        description = "oc-local-project report"
+        text = `opencode-local-project wake: the overnight report time is due. Give the owner the report, then call oc_lp_watch({ "action": "clear_report", "slug": "${slug}" }).`
+        description = "opencode-local-project report"
         transition = "report"
         watch.ended = true
         state.overnight = state.overnight ?? { inEffect: true, planFile: null, reportDue: false }
